@@ -26,7 +26,7 @@ class AIProvider(ABC):
         prompt: str,
         system_prompt: Optional[str] = None,
         temperature: float = 0.2,
-        max_tokens: int = 1500
+        max_tokens: int = 2048
     ) -> str:
         """Generates text completion for a prompt."""
         pass

@@ -148,3 +148,33 @@ async def test_rag_engine_provider_failure_returns_503(db_session, mocker):
 
     assert exc_info.value.status_code == 503
     assert exc_info.value.detail == "AI service is temporarily unavailable. Please try again in a moment."
+
+
+@pytest.mark.asyncio
+async def test_rag_engine_passes_2048_max_tokens_and_handles_timeout(db_session, mocker):
+    """RAGEngine uses max_tokens=2048 and preserves clean 503 handling on Gemini timeout."""
+    repo = Repository(
+        id="test-repo-timeout",
+        github_url="https://github.com/test/timeout-repo",
+        owner="test",
+        name="timeout-repo",
+        default_branch="main"
+    )
+    db_session.add(repo)
+    await db_session.commit()
+
+    rag = RAGEngine(db_session)
+    gen_spy = mocker.patch.object(rag.ai_provider, "generate_text", return_value="Fast answer")
+
+    answer, _ = await rag.answer_question("test-repo-timeout", "Summarize the codebase")
+    assert answer == "Fast answer"
+    assert gen_spy.call_args.kwargs["max_tokens"] == 2048
+
+    mocker.patch.object(
+        rag.ai_provider,
+        "generate_text",
+        side_effect=AIProviderError("Gemini API request timed out after 30.0s", provider="gemini")
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await rag.answer_question("test-repo-timeout", "Summarize the codebase")
+    assert exc_info.value.status_code == 503

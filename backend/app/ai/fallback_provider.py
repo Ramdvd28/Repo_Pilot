@@ -30,7 +30,7 @@ class FallbackAIProvider(AIProvider):
         prompt: str,
         system_prompt: Optional[str] = None,
         temperature: float = 0.2,
-        max_tokens: int = 1500
+        max_tokens: int = 2048
     ) -> str:
         primary_error: Optional[Exception] = None
 
@@ -58,13 +58,18 @@ class FallbackAIProvider(AIProvider):
         except Exception as exc:
             primary_error = exc
             logger.warning(
-                "Primary AI provider (Gemini) failed. Cause: %s",
-                str(exc)
+                "Primary AI provider (Gemini) failed (%s). Cause: %s",
+                type(exc).__name__,
+                str(exc) or repr(exc)
             )
 
         # If Gemini was configured and failed, do not return Groq's offline stub when GROQ_API_KEY is absent
         if primary_has_key and not fallback_has_key:
-            logger.error("Groq fallback skipped because GROQ_API_KEY is not configured. Primary error: %s", str(primary_error))
+            logger.error(
+                "Groq fallback skipped because GROQ_API_KEY is not configured. Primary error (%s): %s",
+                type(primary_error).__name__,
+                str(primary_error) or repr(primary_error)
+            )
             raise AIProviderError(
                 "AI service is temporarily unavailable. Please try again in a moment.",
                 provider="fallback"

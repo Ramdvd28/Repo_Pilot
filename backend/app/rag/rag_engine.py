@@ -182,7 +182,7 @@ class RAGEngine:
                 prompt=prompt,
                 system_prompt=SYSTEM_PROMPT,
                 temperature=0.2,
-                max_tokens=1500
+                max_tokens=2048
             )
             return answer, sources
         except AIProviderError as e:

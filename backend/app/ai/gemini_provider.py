@@ -3,9 +3,13 @@ import math
 import hashlib
 import random
 import asyncio
+import inspect
+import logging
 from typing import List, Optional
 from app.ai.base import AIProvider, AIProviderError
 from app.core.config import settings
+
+logger = logging.getLogger("repopilot.ai.gemini")
 
 try:
     from google import genai
@@ -61,6 +65,40 @@ class GeminiProvider(AIProvider):
         elif HAS_LEGACY_GEMINI_SDK and self.api_key:
             legacy_genai.configure(api_key=self.api_key)
 
+    def _get_client(self):
+        """Returns the active google-genai Client, creating one if previously closed."""
+        if self._client is None and HAS_GENAI_SDK and self.api_key:
+            self._client = genai.Client(api_key=self.api_key)
+        return self._client
+
+    async def _close_client(self, client) -> None:
+        """Closes async and sync transports on a google-genai Client safely."""
+        if client is None:
+            return
+        try:
+            aio_obj = getattr(client, "aio", None)
+            aclose_fn = getattr(aio_obj, "aclose", None) if aio_obj is not None else None
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if inspect.isawaitable(res):
+                    await res
+        except Exception as close_err:
+            logger.debug("Ignoring error while closing Gemini async client: %s", close_err)
+
+        try:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
+        except Exception as close_err:
+            logger.debug("Ignoring error while closing Gemini sync client: %s", close_err)
+
+        if client is self._client:
+            self._client = None
+
+    async def aclose(self) -> None:
+        """Explicitly closes any active Gemini SDK client held by this provider."""
+        await self._close_client(self._client)
+
     def is_configured(self) -> bool:
         """Returns True if a live Gemini API key and SDK client are available."""
         return bool(self.api_key and (HAS_GENAI_SDK or HAS_LEGACY_GEMINI_SDK))
@@ -70,30 +108,44 @@ class GeminiProvider(AIProvider):
         prompt: str,
         system_prompt: Optional[str] = None,
         temperature: float = 0.2,
-        max_tokens: int = 1500
+        max_tokens: int = 2048
     ) -> str:
-        if self.api_key and HAS_GENAI_SDK and self._client is not None:
-            try:
-                config = genai_types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=temperature,
-                    max_output_tokens=max_tokens,
-                )
-                response = await asyncio.wait_for(
-                    self._client.aio.models.generate_content(
-                        model=self.model_name,
-                        contents=prompt,
-                        config=config,
-                    ),
-                    timeout=settings.AI_TIMEOUT_SECONDS,
-                )
-                if response and getattr(response, "text", None):
-                    return response.text
-                raise AIProviderError("Gemini returned an empty or blocked response", provider="gemini")
-            except Exception as e:
-                if isinstance(e, AIProviderError):
-                    raise
-                raise AIProviderError(f"Gemini API error: {str(e)}", provider="gemini") from e
+        if self.api_key and HAS_GENAI_SDK:
+            client = self._get_client()
+            if client is not None:
+                try:
+                    config_kwargs = {
+                        "system_instruction": system_prompt,
+                        "temperature": temperature,
+                        "max_output_tokens": max_tokens,
+                    }
+                    if hasattr(genai_types, "ThinkingConfig"):
+                        config_kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_level="LOW")
+                    config = genai_types.GenerateContentConfig(**config_kwargs)
+
+                    response = await asyncio.wait_for(
+                        client.aio.models.generate_content(
+                            model=self.model_name,
+                            contents=prompt,
+                            config=config,
+                        ),
+                        timeout=settings.AI_TIMEOUT_SECONDS,
+                    )
+                    if response and getattr(response, "text", None):
+                        return response.text
+                    raise AIProviderError("Gemini returned an empty or blocked response", provider="gemini")
+                except asyncio.TimeoutError as e:
+                    msg = f"Gemini API request timed out after {settings.AI_TIMEOUT_SECONDS}s (model={self.model_name})"
+                    logger.error(msg)
+                    raise AIProviderError(msg, provider="gemini") from e
+                except Exception as e:
+                    if isinstance(e, AIProviderError):
+                        raise
+                    detail = str(e) or repr(e)
+                    logger.error("Gemini API error (%s, model=%s): %s", type(e).__name__, self.model_name, detail)
+                    raise AIProviderError(f"Gemini API error ({type(e).__name__}): {detail}", provider="gemini") from e
+                finally:
+                    await self._close_client(client)
 
         if self.api_key and HAS_LEGACY_GEMINI_SDK:
             try:
@@ -123,10 +175,16 @@ class GeminiProvider(AIProvider):
                     return response.text
 
                 raise AIProviderError("Gemini returned an empty or blocked response", provider="gemini")
+            except asyncio.TimeoutError as e:
+                msg = f"Gemini API request timed out after {settings.AI_TIMEOUT_SECONDS}s (model={self.model_name})"
+                logger.error(msg)
+                raise AIProviderError(msg, provider="gemini") from e
             except Exception as e:
                 if isinstance(e, AIProviderError):
                     raise
-                raise AIProviderError(f"Gemini API error: {str(e)}", provider="gemini") from e
+                detail = str(e) or repr(e)
+                logger.error("Gemini API error (%s, model=%s): %s", type(e).__name__, self.model_name, detail)
+                raise AIProviderError(f"Gemini API error ({type(e).__name__}): {detail}", provider="gemini") from e
 
         # Fallback when GEMINI_API_KEY is not configured (offline / local development)
         return (
@@ -173,40 +231,50 @@ class GeminiProvider(AIProvider):
                 results.append(_l2_normalize([rng.uniform(-1.0, 1.0) for _ in range(dim)]))
             return results
 
-        if HAS_GENAI_SDK and self._client is not None:
-            try:
-                config = genai_types.EmbedContentConfig(
-                    task_type=norm_task,
-                    output_dimensionality=dim,
-                )
-                # Wrap each text as an explicit Content object: for multimodal models like
-                # gemini-embedding-2, passing a raw list[str] merges strings into one Content.
-                content_items = [
-                    genai_types.Content(parts=[genai_types.Part.from_text(text=item)])
-                    for item in texts
-                ]
-                response = await asyncio.wait_for(
-                    self._client.aio.models.embed_content(
-                        model=model_name,
-                        contents=content_items,
-                        config=config,
-                    ),
-                    timeout=settings.AI_TIMEOUT_SECONDS,
-                )
-                if not response or not getattr(response, "embeddings", None):
-                    raise AIProviderError("Gemini Embedding API returned no embeddings", provider="gemini")
-
-                vectors = [_fit_dimensions(list(emb.values), dim) for emb in response.embeddings]
-                if len(vectors) != len(texts):
-                    raise AIProviderError(
-                        f"Gemini Embedding API count mismatch: expected {len(texts)}, got {len(vectors)}",
-                        provider="gemini",
+        if HAS_GENAI_SDK:
+            client = self._get_client()
+            if client is not None:
+                try:
+                    config = genai_types.EmbedContentConfig(
+                        task_type=norm_task,
+                        output_dimensionality=dim,
                     )
-                return vectors
-            except Exception as e:
-                if isinstance(e, AIProviderError):
-                    raise
-                raise AIProviderError(f"Gemini Embedding API error: {str(e)}", provider="gemini") from e
+                    # Wrap each text as an explicit Content object: for multimodal models like
+                    # gemini-embedding-2, passing a raw list[str] merges strings into one Content.
+                    content_items = [
+                        genai_types.Content(parts=[genai_types.Part.from_text(text=item)])
+                        for item in texts
+                    ]
+                    response = await asyncio.wait_for(
+                        client.aio.models.embed_content(
+                            model=model_name,
+                            contents=content_items,
+                            config=config,
+                        ),
+                        timeout=settings.AI_TIMEOUT_SECONDS,
+                    )
+                    if not response or not getattr(response, "embeddings", None):
+                        raise AIProviderError("Gemini Embedding API returned no embeddings", provider="gemini")
+
+                    vectors = [_fit_dimensions(list(emb.values), dim) for emb in response.embeddings]
+                    if len(vectors) != len(texts):
+                        raise AIProviderError(
+                            f"Gemini Embedding API count mismatch: expected {len(texts)}, got {len(vectors)}",
+                            provider="gemini",
+                        )
+                    return vectors
+                except asyncio.TimeoutError as e:
+                    msg = f"Gemini Embedding API request timed out after {settings.AI_TIMEOUT_SECONDS}s (model={model_name})"
+                    logger.error(msg)
+                    raise AIProviderError(msg, provider="gemini") from e
+                except Exception as e:
+                    if isinstance(e, AIProviderError):
+                        raise
+                    detail = str(e) or repr(e)
+                    logger.error("Gemini Embedding API error (%s, model=%s): %s", type(e).__name__, model_name, detail)
+                    raise AIProviderError(f"Gemini Embedding API error ({type(e).__name__}): {detail}", provider="gemini") from e
+                finally:
+                    await self._close_client(client)
 
         if HAS_LEGACY_GEMINI_SDK:
             try:
@@ -226,9 +294,15 @@ class GeminiProvider(AIProvider):
                 if len(texts) == 1 and isinstance(raw, list) and raw and isinstance(raw[0], (int, float)):
                     return [_fit_dimensions(list(raw), dim)]
                 return [_fit_dimensions(list(vec), dim) for vec in raw]
+            except asyncio.TimeoutError as e:
+                msg = f"Gemini Embedding API request timed out after {settings.AI_TIMEOUT_SECONDS}s (model={model_name})"
+                logger.error(msg)
+                raise AIProviderError(msg, provider="gemini") from e
             except Exception as e:
                 if isinstance(e, AIProviderError):
                     raise
-                raise AIProviderError(f"Gemini Embedding API error: {str(e)}", provider="gemini") from e
+                detail = str(e) or repr(e)
+                logger.error("Gemini Embedding API error (%s, model=%s): %s", type(e).__name__, model_name, detail)
+                raise AIProviderError(f"Gemini Embedding API error ({type(e).__name__}): {detail}", provider="gemini") from e
 
         raise AIProviderError("No Gemini SDK installed for embeddings", provider="gemini")
