@@ -61,3 +61,14 @@ def test_postgres_url_env_resolution(monkeypatch):
     assert "ep-cool.us-east-1.aws.neon.tech" in url
     assert "ssl=require" in url
 
+
+def test_direct_unpooled_url_resolution_and_pooler_connect_args(monkeypatch):
+    # Direct migration URL prefers DATABASE_URL_UNPOOLED over pooled DATABASE_URL
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-wind-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require")
+    monkeypatch.setenv("DATABASE_URL_UNPOOLED", "postgresql://user:pass@ep-wind.us-east-2.aws.neon.tech/neondb?sslmode=require")
+
+    assert "-pooler" in settings.async_database_url
+    assert "-pooler" not in settings.direct_async_database_url
+    assert "ep-wind.us-east-2.aws.neon.tech" in settings.direct_async_database_url
+
+

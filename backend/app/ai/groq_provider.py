@@ -78,7 +78,7 @@ class GroqProvider(AIProvider):
             f"Based on the repository context:\n{prompt[:300]}..."
         )
 
-    async def generate_embedding(self, text: str) -> List[float]:
+    async def generate_embedding(self, text: str, task_type: str = "retrieval_document") -> List[float]:
         dim = settings.EMBEDDING_DIMENSION or 768
         seed = int(hashlib.md5(text.encode("utf-8")).hexdigest(), 16)
         rng = random.Random(seed)

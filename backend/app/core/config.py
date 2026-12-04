@@ -1,9 +1,19 @@
 import os
 import json
+from pathlib import Path
 from typing import List, Optional, Union
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+_ROOT_DIR = Path(__file__).resolve().parents[3]
+_ENV_FILES = (
+    str(_ROOT_DIR / ".env"),
+    str(_ROOT_DIR / ".env.local"),
+    str(_BACKEND_DIR / ".env"),
+    str(_BACKEND_DIR / ".env.local"),
+)
 
 
 def normalize_database_url(raw_url: str) -> str:
@@ -80,22 +90,24 @@ class Settings(BaseSettings):
     
     # Supported managed PostgreSQL environment variable names (Neon, Supabase, Vercel Postgres, AWS RDS)
     DATABASE_URL: Optional[str] = None
+    DATABASE_URL_UNPOOLED: Optional[str] = None
     POSTGRES_URL: Optional[str] = None
     POSTGRES_PRISMA_URL: Optional[str] = None
     POSTGRES_URL_NON_POOLING: Optional[str] = None
 
     @property
     def async_database_url(self) -> str:
-        # Check all standard PostgreSQL environment variables
+        # Check runtime environment variables first (12-factor / Vercel / test monkeypatch precedence),
+        # then Settings values loaded from .env / .env.local (prefers pooled DATABASE_URL for app traffic).
         raw_url = (
-            self.DATABASE_URL
-            or self.POSTGRES_URL
-            or self.POSTGRES_PRISMA_URL
-            or self.POSTGRES_URL_NON_POOLING
-            or os.environ.get("DATABASE_URL")
+            os.environ.get("DATABASE_URL")
             or os.environ.get("POSTGRES_URL")
             or os.environ.get("POSTGRES_PRISMA_URL")
             or os.environ.get("POSTGRES_URL_NON_POOLING")
+            or self.DATABASE_URL
+            or self.POSTGRES_URL
+            or self.POSTGRES_PRISMA_URL
+            or self.POSTGRES_URL_NON_POOLING
         )
 
         is_serverless = bool(
@@ -114,6 +126,32 @@ class Settings(BaseSettings):
         # Local development fallback
         return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
 
+    @property
+    def direct_async_database_url(self) -> str:
+        """
+        Direct (unpooled) connection string for Alembic schema migrations and DDL.
+        Per Neon best practices, migrations bypass PgBouncer (-pooler) using DATABASE_URL_UNPOOLED.
+        """
+        raw_direct = (
+            os.environ.get("DATABASE_URL_UNPOOLED")
+            or os.environ.get("POSTGRES_URL_NON_POOLING")
+            or self.DATABASE_URL_UNPOOLED
+            or self.POSTGRES_URL_NON_POOLING
+        )
+        if raw_direct:
+            return normalize_database_url(raw_direct)
+        return self.async_database_url
+
+    @property
+    def sync_database_url(self) -> str:
+        """Synchronous database URL for Alembic migrations and sync tooling."""
+        url = self.async_database_url
+        if url.startswith("postgresql+asyncpg://"):
+            return "postgresql://" + url[len("postgresql+asyncpg://"):]
+        if url.startswith("sqlite+aiosqlite:///"):
+            return "sqlite:///" + url[len("sqlite+aiosqlite:///"):]
+        return url
+
     # GitHub API
     GITHUB_TOKEN: Optional[str] = None
 
@@ -124,14 +162,15 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     AI_TIMEOUT_SECONDS: float = 30.0
 
-    # Embeddings Configuration
+    # Embeddings & Semantic RAG Configuration
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-2"
     EMBEDDING_MODEL: str = "gemini-embedding-2"
     EMBEDDING_DIMENSIONS: int = 768
     EMBEDDING_DIMENSION: int = 768
+    SEMANTIC_RAG_ENABLED: bool = True
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=_ENV_FILES,
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore"

@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.config import settings
 from app.core.database import init_db
+from app.ai.base import AIProviderError
 from app.api.v1.router import api_router
 
 
@@ -77,11 +78,19 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
+@app.exception_handler(AIProviderError)
+async def ai_provider_exception_handler(request: Request, exc: AIProviderError):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "AI service is temporarily unavailable. Please try again in a moment."}
+    )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     import traceback
     traceback.print_exc()
     return JSONResponse(
         status_code=500,
-        content={"detail": f"An unexpected server error occurred: {str(exc)}"}
+        content={"detail": "An unexpected server error occurred. Please try again later."}
     )

@@ -262,3 +262,40 @@ async def test_chat_ai_provider_failure_returns_clean_503(async_client: AsyncCli
     assert detail == "AI service is temporarily unavailable. Please try again in a moment."
     assert "Sensitive" not in detail
 
+
+@pytest.mark.asyncio
+async def test_chat_session_isolation_across_repositories(async_client: AsyncClient, db_session, mocker):
+    """Sessions created in repo A cannot be read or appended via repo B endpoints."""
+    repo_a = Repository(id="iso-repo-a", github_url="https://github.com/t/a", owner="t", name="a")
+    repo_b = Repository(id="iso-repo-b", github_url="https://github.com/t/b", owner="t", name="b")
+    db_session.add_all([repo_a, repo_b])
+    await db_session.commit()
+
+    chat_a = await async_client.post("/api/v1/repos/iso-repo-a/chat", json={"question": "Hello repo A"})
+    assert chat_a.status_code == 200
+    session_a = chat_a.json()["session_id"]
+
+    # Attempting to read repo A's session messages via repo B must return 404
+    leak_resp = await async_client.get(f"/api/v1/repos/iso-repo-b/chat/messages?session_id={session_a}")
+    assert leak_resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_non_chat_ai_endpoint_returns_clean_503_on_provider_error(async_client: AsyncClient, db_session, mocker):
+    """AIProviderError on non-chat endpoints (e.g. /docs/generate) returns sanitized HTTP 503."""
+    from app.ai.base import AIProviderError
+
+    repo = Repository(id="docs-fail-repo", github_url="https://github.com/t/docsfail", owner="t", name="docsfail")
+    db_session.add(repo)
+    await db_session.commit()
+
+    mocker.patch(
+        "app.ai.fallback_provider.FallbackAIProvider.generate_text",
+        side_effect=AIProviderError("Raw upstream API key=secret_xyz error", provider="fallback")
+    )
+
+    resp = await async_client.post("/api/v1/repos/docs-fail-repo/docs/generate")
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "AI service is temporarily unavailable. Please try again in a moment."
+    assert "secret_xyz" not in resp.text
+

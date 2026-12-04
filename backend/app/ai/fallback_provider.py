@@ -35,11 +35,11 @@ class FallbackAIProvider(AIProvider):
         primary_error: Optional[Exception] = None
 
         # 1. Attempt Gemini (Primary)
+        primary_has_key = bool(getattr(self.primary, "api_key", None))
+        fallback_has_key = bool(getattr(self.fallback, "api_key", None))
+
         try:
             # If primary has no API key but fallback does, skip directly to fallback
-            primary_has_key = bool(getattr(self.primary, "api_key", None))
-            fallback_has_key = bool(getattr(self.fallback, "api_key", None))
-
             if not primary_has_key and fallback_has_key:
                 logger.info("Gemini API key not configured; routing request directly to Groq fallback.")
                 return await self.fallback.generate_text(
@@ -58,9 +58,17 @@ class FallbackAIProvider(AIProvider):
         except Exception as exc:
             primary_error = exc
             logger.warning(
-                "Primary AI provider (Gemini) failed. Engaging automatic Groq fallback. Cause: %s",
+                "Primary AI provider (Gemini) failed. Cause: %s",
                 str(exc)
             )
+
+        # If Gemini was configured and failed, do not return Groq's offline stub when GROQ_API_KEY is absent
+        if primary_has_key and not fallback_has_key:
+            logger.error("Groq fallback skipped because GROQ_API_KEY is not configured. Primary error: %s", str(primary_error))
+            raise AIProviderError(
+                "AI service is temporarily unavailable. Please try again in a moment.",
+                provider="fallback"
+            ) from primary_error
 
         # 2. Attempt Groq (Automatic Fallback)
         try:
@@ -82,10 +90,10 @@ class FallbackAIProvider(AIProvider):
                 provider="fallback"
             ) from fallback_exc
 
-    async def generate_embedding(self, text: str) -> List[float]:
+    async def generate_embedding(self, text: str, task_type: str = "retrieval_document") -> List[float]:
         try:
-            return await self.primary.generate_embedding(text)
+            return await self.primary.generate_embedding(text, task_type=task_type)
         except Exception as e:
             logger.warning("Primary embedding generation failed (%s). Falling back.", str(e))
-            return await self.fallback.generate_embedding(text)
+            return await self.fallback.generate_embedding(text, task_type=task_type)
 

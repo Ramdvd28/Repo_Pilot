@@ -4,11 +4,27 @@ from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import NullPool
+from sqlalchemy import text
 from app.core.config import settings
 
 
 class Base(DeclarativeBase):
     pass
+
+
+# Track whether pgvector is available in the connected database
+_pgvector_available = False
+
+
+def pgvector_available() -> bool:
+    """Returns True if the connected database has pgvector enabled."""
+    return _pgvector_available
+
+
+def set_pgvector_available(available: bool) -> None:
+    """Explicitly updates pgvector availability flag (useful for testing)."""
+    global _pgvector_available
+    _pgvector_available = available
 
 
 def is_serverless_env() -> bool:
@@ -36,7 +52,12 @@ def _create_engine_and_session(url: str):
             connect_args={"check_same_thread": False}
         )
     else:
-        # Managed PostgreSQL configuration
+        # Managed PostgreSQL configuration (Neon / PgBouncer compatible)
+        connect_args = {"timeout": 15.0 if is_serverless_env() else 10.0}
+        # PgBouncer transaction-mode poolers (-pooler) do not support session-scoped prepared statements
+        if "-pooler" in url:
+            connect_args["statement_cache_size"] = 0
+
         if is_serverless_env():
             # For serverless microVM containers (Vercel/Lambda), NullPool prevents connection leaks
             # across frozen/recycled instances, and timeout=15 allows managed databases (e.g. Neon)
@@ -45,7 +66,7 @@ def _create_engine_and_session(url: str):
                 url,
                 echo=False,
                 poolclass=NullPool,
-                connect_args={"timeout": 15.0}
+                connect_args=connect_args
             )
         else:
             eng = create_async_engine(
@@ -53,7 +74,7 @@ def _create_engine_and_session(url: str):
                 echo=False,
                 pool_pre_ping=True,
                 pool_recycle=300,
-                connect_args={"timeout": 10.0}
+                connect_args=connect_args
             )
 
     session_factory = async_sessionmaker(
@@ -70,8 +91,47 @@ engine, AsyncSessionLocal = _create_engine_and_session(settings.async_database_u
 _db_initialized = False
 
 
+async def _setup_pgvector(conn) -> bool:
+    """Enable pgvector extension on PostgreSQL."""
+    try:
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        return True
+    except Exception as e:
+        print(f"[Database] pgvector extension not available: {e}")
+        return False
+
+
+async def _ensure_pgvector_schema(conn, dimensions: int) -> None:
+    """Ensure embedding columns and vector similarity index exist on code_chunks."""
+    try:
+        await conn.execute(text(
+            f"ALTER TABLE code_chunks ADD COLUMN IF NOT EXISTS embedding vector({dimensions})"
+        ))
+        await conn.execute(text(
+            "ALTER TABLE code_chunks ADD COLUMN IF NOT EXISTS embedding_model VARCHAR(100)"
+        ))
+
+        # Prefer HNSW cosine similarity index (no training phase required); fall back gracefully
+        try:
+            await conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS idx_code_chunks_embedding "
+                "ON code_chunks USING hnsw (embedding vector_cosine_ops)"
+            ))
+        except Exception as idx_err:
+            print(f"[Database] HNSW index creation skipped ({idx_err}); trying IVFFlat fallback")
+            try:
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS idx_code_chunks_embedding "
+                    "ON code_chunks USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100)"
+                ))
+            except Exception as ivf_err:
+                print(f"[Database] Vector index creation skipped: {ivf_err}")
+    except Exception as e:
+        print(f"[Database] Embedding column setup deferred: {e}")
+
+
 async def init_db() -> None:
-    global engine, AsyncSessionLocal, _db_initialized
+    global engine, AsyncSessionLocal, _db_initialized, _pgvector_available
     is_serverless = is_serverless_env()
     current_url = settings.async_database_url
 
@@ -86,13 +146,39 @@ async def init_db() -> None:
     try:
         # Import models so Base.metadata is fully populated with all tables
         import app.models  # noqa: F401
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+        # Use direct unpooled connection for schema/extension DDL when configured (Neon best practice)
+        ddl_url = settings.direct_async_database_url
+        use_separate_ddl_engine = (
+            not current_url.startswith("sqlite")
+            and ddl_url
+            and ddl_url != current_url
+        )
+        ddl_engine = _create_engine_and_session(ddl_url)[0] if use_separate_ddl_engine else engine
+        try:
+            async with ddl_engine.begin() as conn:
+                # Setup pgvector before creating tables (PostgreSQL only)
+                if not current_url.startswith("sqlite"):
+                    _pgvector_available = await _setup_pgvector(conn)
+
+                await conn.run_sync(Base.metadata.create_all)
+
+                # Ensure columns & HNSW cosine index exist for both fresh & pre-existing DBs
+                if _pgvector_available:
+                    dim = settings.EMBEDDING_DIMENSIONS or 768
+                    await _ensure_pgvector_schema(conn, dim)
+        finally:
+            if use_separate_ddl_engine:
+                await ddl_engine.dispose()
+
         _db_initialized = True
+        if _pgvector_available:
+            print(f"[Database] pgvector enabled — semantic RAG with {settings.EMBEDDING_DIMENSIONS}-dim vectors")
+        else:
+            mode = "SQLite" if current_url.startswith("sqlite") else "PostgreSQL (no pgvector)"
+            print(f"[Database] Running with {mode} — TF-IDF fallback retrieval")
+
     except Exception as e:
         if is_serverless:
-            # In serverless environments, DO NOT silently fall back to /tmp/repopilot.db!
-            # Ephemeral SQLite masks the failure and causes repository records to disappear on subsequent requests.
             print(
                 f"[Database] CRITICAL: Failed to connect or initialize managed PostgreSQL on Vercel: {e}. "
                 f"Ephemeral SQLite fallback is strictly prohibited in serverless mode to prevent cross-instance data loss. "
@@ -105,6 +191,7 @@ async def init_db() -> None:
                 print(f"[Database] Local PostgreSQL connection failed ({e}). Falling back to local SQLite database...")
                 sqlite_url = _get_sqlite_url()
                 engine, AsyncSessionLocal = _create_engine_and_session(sqlite_url)
+                _pgvector_available = False
                 async with engine.begin() as conn:
                     await conn.run_sync(Base.metadata.create_all)
                 _db_initialized = True

@@ -116,11 +116,11 @@ class RAGEngine:
         if metadata_answer:
             return metadata_answer, []
 
-        # 2. Retrieve top chunks (retrieves up to 6)
+        # 2. Retrieve top 5 chunks via semantic search (pgvector) or TF-IDF fallback
         raw_chunks = await self.vector_store.search_relevant_chunks(
             repository_id=repository_id,
             query=question,
-            top_k=6
+            top_k=5
         )
 
         # 3. Deduplicate chunks & build focused context

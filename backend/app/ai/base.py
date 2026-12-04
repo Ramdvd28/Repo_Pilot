@@ -32,6 +32,6 @@ class AIProvider(ABC):
         pass
 
     @abstractmethod
-    async def generate_embedding(self, text: str) -> List[float]:
+    async def generate_embedding(self, text: str, task_type: str = "retrieval_document") -> List[float]:
         """Generates vector embedding for input text."""
         pass

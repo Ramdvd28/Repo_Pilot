@@ -1,15 +1,18 @@
 import time
+import hashlib
 from typing import Dict, Any, List
+from pgvector import Vector as PgVector
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import delete, select
+from sqlalchemy import delete, text
 from fastapi import HTTPException, status
 
-from app.models.repository import Repository
 from app.models.schema_models import RepositoryFile, CodeChunk
 from app.services.clone_service import CloneService
 from app.services.file_scanner_service import FileScannerService
 from app.services.chunker_service import CodeChunkerService
 from app.services.repo_service import RepositoryService
+from app.core.database import pgvector_available
+from app.core.config import settings
 
 
 class IngestionService:
@@ -19,6 +22,35 @@ class IngestionService:
         self.scanner_service = FileScannerService()
         self.chunker_service = CodeChunkerService()
         self.repo_service = RepositoryService(db)
+
+    async def _collect_existing_embeddings(self, repo_id: str) -> Dict[str, List[float]]:
+        """
+        Collects previously stored embeddings for unchanged code chunks so re-indexing
+        avoids redundant Gemini Embedding API calls.
+        """
+        if not pgvector_available():
+            return {}
+
+        current_model = settings.GEMINI_EMBEDDING_MODEL or "gemini-embedding-2"
+        reused: Dict[str, List[float]] = {}
+        try:
+            stmt = text("""
+                SELECT content, embedding::text AS embedding_text
+                FROM code_chunks
+                WHERE repository_id = :repo_id
+                  AND embedding IS NOT NULL
+                  AND embedding_model = :model
+            """)
+            result = await self.db.execute(stmt, {"repo_id": repo_id, "model": current_model})
+            for row in result.fetchall():
+                if row.content and row.embedding_text:
+                    vec = PgVector._from_text(row.embedding_text)
+                    content_hash = hashlib.sha256(row.content.encode("utf-8")).hexdigest()
+                    reused[content_hash] = vec
+        except Exception as e:
+            print(f"[Ingestion] Could not load cached DB embeddings before re-ingest: {e}")
+
+        return reused
 
     async def ingest_repository(self, repo_id: str) -> Dict[str, Any]:
         start_time = time.time()
@@ -41,7 +73,10 @@ class IngestionService:
         # 3. Scan directory tree
         scanned_files = self.scanner_service.scan_repository(cloned_dir)
 
-        # 4. Clear existing files and chunks in DB for this repo_id
+        # 4. Snapshot existing valid embeddings before replacing chunks (cache reuse)
+        reused_embeddings = await self._collect_existing_embeddings(repo.id)
+
+        # 5. Clear existing files and chunks in DB for this repo_id
         await self.db.execute(delete(RepositoryFile).where(RepositoryFile.repository_id == repo.id))
         await self.db.execute(delete(CodeChunk).where(CodeChunk.repository_id == repo.id))
 
@@ -49,7 +84,7 @@ class IngestionService:
         total_chunks_created = 0
         languages_count: Dict[str, int] = {}
 
-        # 5. Process files and generate chunks
+        # 6. Process files and generate chunks
         for file_info in scanned_files:
             rel_path = file_info["file_path"]
             full_path = file_info["full_path"]
@@ -100,9 +135,24 @@ class IngestionService:
 
         await self.db.commit()
 
+        # 7. Generate and store Gemini embeddings in pgvector (when available)
+        embedding_stats = None
+        if pgvector_available() and settings.SEMANTIC_RAG_ENABLED:
+            try:
+                from app.rag.vector_store import VectorStoreService
+                vector_store = VectorStoreService(self.db)
+                embedding_stats = await vector_store.embed_chunks(
+                    repo.id,
+                    reused_embeddings=reused_embeddings,
+                )
+                print(f"[Ingestion] Embeddings processed: {embedding_stats}")
+            except Exception as e:
+                print(f"[Ingestion] Embedding generation failed (non-fatal): {e}")
+                embedding_stats = {"error": str(e)}
+
         duration = round(time.time() - start_time, 2)
 
-        return {
+        result = {
             "repository_id": repo.id,
             "status": "success",
             "files_indexed": total_files_indexed,
@@ -110,3 +160,8 @@ class IngestionService:
             "languages_found": languages_count,
             "ingestion_time_seconds": duration
         }
+
+        if embedding_stats:
+            result["embeddings"] = embedding_stats
+
+        return result

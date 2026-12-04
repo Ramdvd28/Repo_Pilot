@@ -55,10 +55,15 @@ async def chat_with_repository(
             detail=f"Repository '{repo_id}' not found."
         )
 
-    # Get or create ChatSession
+    # Get or create ChatSession scoped strictly to this repository
     session_id = payload.session_id
     if session_id:
-        sess_result = await db.execute(select(ChatSession).where(ChatSession.id == session_id))
+        sess_result = await db.execute(
+            select(ChatSession).where(
+                ChatSession.id == session_id,
+                ChatSession.repository_id == repo_id
+            )
+        )
         session = sess_result.scalars().first()
         if not session:
             session_id = None
@@ -155,6 +160,19 @@ async def get_chat_messages(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Repository '{repo_id}' not found."
+        )
+
+    sess_result = await db.execute(
+        select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.repository_id == repo_id
+        )
+    )
+    session = sess_result.scalars().first()
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Chat session '{session_id}' not found for repository '{repo_id}'."
         )
 
     result = await db.execute(

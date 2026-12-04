@@ -1,10 +1,15 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional, Dict, Any, List
-from sqlalchemy import String, Integer, DateTime, JSON, Text, ForeignKey, Float
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import String, Integer, DateTime, JSON, Text, ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
+from app.core.config import settings
 from app.core.database import Base
 from app.models.repository import Repository, utc_now
+
+
+EMBEDDING_DIM = settings.EMBEDDING_DIMENSIONS or 768
 
 
 class RepositoryFile(Base):
@@ -30,6 +35,12 @@ class CodeChunk(Base):
     end_line: Mapped[int] = mapped_column(Integer, nullable=False)
     symbol_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[Optional[List[float]]] = mapped_column(
+        Vector(EMBEDDING_DIM).with_variant(JSON(), "sqlite"),
+        nullable=True,
+        deferred=True,
+    )
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

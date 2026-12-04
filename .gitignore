@@ -58,3 +58,6 @@ backend/storage/
 backend/cloned_repos/
 *.sqlite
 *.db
+.neon
+node_modules/
+.env.local
