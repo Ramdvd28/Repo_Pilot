@@ -57,6 +57,18 @@ export interface CodeChunk {
   content: string;
 }
 
+export interface IngestionEmbeddingStats {
+  total_chunks: number;
+  embedded: number;
+  reused?: number;
+  skipped: number;
+  failed: number;
+  partial?: boolean;
+  model?: string;
+  dimensions?: number;
+  error?: string;
+}
+
 export interface IngestionSummary {
   repository_id: string;
   status: string;
@@ -64,6 +76,7 @@ export interface IngestionSummary {
   chunks_created: number;
   languages_found: Record<string, number>;
   ingestion_time_seconds: number;
+  embeddings?: IngestionEmbeddingStats;
 }
 
 export interface ChunkSource {

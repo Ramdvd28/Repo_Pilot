@@ -490,3 +490,29 @@ def test_alembic_pgvector_migration_offline_sql():
     assert "vector(768)" in sql
     assert "vector_cosine_ops" in sql
     assert "embedding_model" in sql
+
+
+@pytest.mark.asyncio
+async def test_embed_chunks_respects_serverless_time_budget(db_session):
+    """When max_duration_seconds is exhausted between batches, embed_chunks stops gracefully and marks partial=True."""
+    c1 = CodeChunk(repository_id="repo-budget", file_path="a.py", language="Python", start_line=1, end_line=5, symbol_name="a", content="def a(): pass")
+    c2 = CodeChunk(repository_id="repo-budget", file_path="b.py", language="Python", start_line=1, end_line=5, symbol_name="b", content="def b(): pass")
+
+    mock_db = MagicMock()
+    chunks_result = MagicMock()
+    chunks_result.scalars.return_value.all.return_value = [c1, c2]
+    mock_db.execute = AsyncMock(side_effect=[chunks_result, MagicMock()])
+    mock_db.commit = AsyncMock()
+
+    provider = MagicMock()
+    provider.is_configured.return_value = True
+    provider.generate_embeddings_batch = AsyncMock(return_value=[[0.1] * 768])
+
+    vs = VectorStoreService(mock_db, embedding_provider=provider)
+    # batch_size=1, max_duration_seconds=0.0 allows batch 0 then stops cleanly before batch 1
+    stats = await vs.embed_chunks("repo-budget", batch_size=1, max_duration_seconds=0.0)
+
+    assert stats["embedded"] == 1
+    assert stats["partial"] is True
+    assert stats["skipped"] == 1
+    assert provider.generate_embeddings_batch.await_count == 1

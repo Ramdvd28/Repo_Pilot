@@ -29,14 +29,51 @@ export class ApiError extends Error {
   }
 }
 
-async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(options?.headers || {}),
-    },
-  });
+interface FetchJsonOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+async function fetchJson<T>(url: string, options?: FetchJsonOptions): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...restOptions } = options || {};
+  const controller = new AbortController();
+  let didTimeout = false;
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+  }
+
+  const timeoutId = timeoutMs
+    ? setTimeout(() => {
+        didTimeout = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...restOptions,
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        ...(restOptions?.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (didTimeout) {
+      throw new ApiError(
+        "The request timed out while waiting for the server. Please retry or check File Explorer.",
+        504
+      );
+    }
+    throw err;
+  }
+  if (timeoutId) clearTimeout(timeoutId);
 
   if (!response.ok) {
     let errorDetail = "";
@@ -44,12 +81,16 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
       const errorJson = await response.json();
       errorDetail = errorJson.detail || errorJson.message || "";
     } catch {
-      // Response body is not JSON (e.g. HTML 404/500/502)
+      // Response body is not JSON (e.g. HTML 404/500/502/504)
     }
 
     if (!errorDetail) {
       if (response.status === 404) {
         errorDetail = "API endpoint not found (404). Please ensure the backend is running and reachable.";
+      } else if (response.status === 409) {
+        errorDetail = "Repository ingestion is already in progress. Please wait a moment.";
+      } else if (response.status === 504) {
+        errorDetail = "Repository ingestion timed out on the server (504). You can retry ingestion.";
       } else if (response.status === 502 || response.status === 503) {
         errorDetail = `Backend service is temporarily unavailable (${response.status}).`;
       } else {
@@ -86,6 +127,7 @@ export const api = {
   async ingestRepo(repoId: string): Promise<IngestionSummary> {
     return fetchJson<IngestionSummary>(`${API_BASE_URL}/api/v1/repos/${repoId}/ingest`, {
       method: "POST",
+      timeoutMs: 65000,
     });
   },
 

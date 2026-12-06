@@ -47,9 +47,10 @@ class CloneService:
 
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        # Try git clone --depth 1 first
+        # Try git clone --depth 1 first (bounded by timeout for serverless safety)
         git_path = shutil.which("git")
         if git_path:
+            proc = None
             try:
                 cmd = [
                     git_path, "clone", "--depth", "1",
@@ -61,7 +62,10 @@ class CloneService:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE
                 )
-                stdout, stderr = await proc.communicate()
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=settings.INGESTION_CLONE_TIMEOUT_SECONDS
+                )
 
                 if proc.returncode == 0 and target_dir.exists() and any(target_dir.iterdir()):
                     # Remove .git folder inside cloned repo to save space and prevent git conflicts
@@ -69,6 +73,11 @@ class CloneService:
                     if git_folder.exists():
                         shutil.rmtree(git_folder, ignore_errors=True)
                     return target_dir
+            except asyncio.TimeoutError:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                print(f"[CloneService] Git clone timed out after {settings.INGESTION_CLONE_TIMEOUT_SECONDS}s. Falling back to ZIP archive download...")
             except Exception as e:
                 print(f"[CloneService] Git clone failed: {e}. Falling back to ZIP archive download...")
 
@@ -88,7 +97,7 @@ class CloneService:
         if settings.GITHUB_TOKEN:
             headers["Authorization"] = f"token {settings.GITHUB_TOKEN}"
 
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=settings.INGESTION_CLONE_TIMEOUT_SECONDS, follow_redirects=True) as client:
             resp = await client.get(zip_url, headers=headers)
             if resp.status_code != 200:
                 raise HTTPException(

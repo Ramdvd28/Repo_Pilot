@@ -169,6 +169,10 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSION: int = 768
     SEMANTIC_RAG_ENABLED: bool = True
 
+    # Ingestion Timeout Budgets (Serverless safety)
+    INGESTION_CLONE_TIMEOUT_SECONDS: float = 20.0
+    INGESTION_EMBEDDING_BUDGET_SECONDS: float = 25.0
+
     model_config = SettingsConfigDict(
         env_file=_ENV_FILES,
         env_file_encoding="utf-8",

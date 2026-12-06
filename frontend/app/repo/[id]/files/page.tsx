@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
@@ -36,6 +36,7 @@ export default function FileExplorerPage() {
   const [loadingContent, setLoadingContent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ingestionResult, setIngestionResult] = useState<IngestionSummary | null>(null);
+  const ingestInFlightRef = useRef(false);
 
   const loadData = async () => {
     try {
@@ -84,6 +85,8 @@ export default function FileExplorerPage() {
   };
 
   const handleIngest = async () => {
+    if (ingestInFlightRef.current) return;
+    ingestInFlightRef.current = true;
     setIngesting(true);
     setError(null);
     try {
@@ -97,6 +100,7 @@ export default function FileExplorerPage() {
         setError("Repository ingestion failed.");
       }
     } finally {
+      ingestInFlightRef.current = false;
       setIngesting(false);
     }
   };

@@ -1,4 +1,5 @@
 import re
+import time
 import hashlib
 from collections import OrderedDict
 from typing import List, Dict, Any, Optional, Tuple
@@ -254,16 +255,19 @@ class VectorStoreService:
         repository_id: str,
         batch_size: int = 50,
         reused_embeddings: Optional[Dict[str, List[float]]] = None,
+        max_duration_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Generates and stores Gemini Embedding 2 vectors for all code chunks in a repository.
         - Reuses unchanged embeddings passed in `reused_embeddings` (keyed by formatted content hash).
         - Uses LRU cache to eliminate redundant API calls.
         - Batches uncached chunks and commits per batch for resumability.
+        - Stops gracefully if `max_duration_seconds` is reached to avoid serverless timeouts.
         - Skips safely when Gemini API key is missing so pseudo-vectors are never persisted.
         """
         current_model = settings.GEMINI_EMBEDDING_MODEL or "gemini-embedding-2"
         dimensions = settings.EMBEDDING_DIMENSIONS or 768
+        start_time = time.monotonic()
 
         stmt = select(CodeChunk).where(
             CodeChunk.repository_id == repository_id
@@ -285,6 +289,7 @@ class VectorStoreService:
                 "reused": 0,
                 "skipped": total,
                 "failed": 0,
+                "partial": False,
                 "model": current_model,
                 "dimensions": dimensions,
             }
@@ -296,8 +301,19 @@ class VectorStoreService:
         reused = 0
         skipped = 0
         failed = 0
+        partial = False
 
         for i in range(0, len(chunks), batch_size):
+            if max_duration_seconds is not None and i > 0 and (time.monotonic() - start_time) >= max_duration_seconds:
+                partial = True
+                remaining = len(chunks) - i
+                skipped += remaining
+                print(
+                    f"[VectorStore] Reached embedding time budget ({max_duration_seconds:.1f}s) for repo {repository_id}; "
+                    f"committed {embedded + reused} chunks, deferred {remaining} chunks (TF-IDF fallback active)."
+                )
+                break
+
             batch = chunks[i:i + batch_size]
             pending_chunks: List[CodeChunk] = []
             pending_texts: List[str] = []
@@ -366,6 +382,7 @@ class VectorStoreService:
             "reused": reused,
             "skipped": skipped,
             "failed": failed,
+            "partial": partial,
             "model": current_model,
             "dimensions": dimensions,
         }
