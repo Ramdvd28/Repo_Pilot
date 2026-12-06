@@ -14,13 +14,17 @@ const PROTECTED_SEGMENT_RE =
 // Matches inline file citations with optional backticks and optional line/range suffix:
 // Examples:
 // - `src/markupsafe/__init__.py` (lines 24–40)
+// - src/markupsafe/__init__.py lines 45–47
+// - src/markupsafe/__init__.py, lines 45–47
+// - `src/markupsafe/__init__.py` lines 45–47
+// - src/markupsafe/__init__.py lines 45 to 47
 // - src/markupsafe/__init__.py (line 24)
-// - `src/markupsafe/__init__.py`:24-40
-// - src/markupsafe/__init__.py:24-40
-// - src/markupsafe/__init__.py#L24-L40
+// - src/markupsafe/__init__.py:45-47
+// - src/markupsafe/__init__.py#L45-L47
+// - src/markupsafe/__init__.py L45
 // - `src/markupsafe/__init__.py`
 const CITATION_CANDIDATE_RE =
-  /(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\1(?:\s*\(\s*(?:lines?|L)\s*(\d+)(?:\s*[-–—]\s*L?(\d+))?\s*\)|(?::|#L)(\d+)(?:\s*[-–—]\s*L?(\d+))?)?/gi;
+  /(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\1(?:\s*\(\s*(?:lines?\b\s*|L\s*)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?\s*\)|(?:\s*,\s*|\s+)(?:lines?\b\s*|L\s*)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?|(?::L?|#L)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?)?/gi;
 
 export function normalizeRepoPath(rawPath: string): string {
   const trimmed = rawPath.trim().replace(/\\/g, "/");
@@ -168,12 +172,14 @@ function linkifyPlainSegment(
       rawPath: string,
       parenStart?: string,
       parenEnd?: string,
+      wordStart?: string,
+      wordEnd?: string,
       colonStart?: string,
       colonEnd?: string
     ) => {
       const parsedRange = parseLineRange(
-        parenStart ?? colonStart,
-        parenEnd ?? colonEnd
+        parenStart ?? wordStart ?? colonStart,
+        parenEnd ?? wordEnd ?? colonEnd
       );
       const matchedSource = findMatchingSource(
         rawPath,

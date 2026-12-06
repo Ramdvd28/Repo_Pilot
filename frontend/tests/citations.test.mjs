@@ -128,6 +128,87 @@ describe("RAG source matching and inline markdown linkification", () => {
     assert.ok(output.includes("&start=24&end=40)"));
   });
 
+  it("prioritizes explicit unparenthesized and comma/to/L line ranges over RAG chunk bounds", () => {
+    const chunkSources = [
+      {
+        file_path: "src/markupsafe/__init__.py",
+        start_line: 1,
+        end_line: 60,
+        language: "python",
+        symbol_name: "Markup",
+      },
+    ];
+
+    const formats = [
+      {
+        text: "See src/markupsafe/__init__.py lines 45–47 for details.",
+        label: "src/markupsafe/__init__.py lines 45–47",
+        start: 45,
+        end: 47,
+      },
+      {
+        text: "See src/markupsafe/__init__.py, lines 45–47 for details.",
+        label: "src/markupsafe/__init__.py, lines 45–47",
+        start: 45,
+        end: 47,
+      },
+      {
+        text: "See `src/markupsafe/__init__.py` lines 45–47 for details.",
+        label: "`src/markupsafe/__init__.py` lines 45–47",
+        start: 45,
+        end: 47,
+      },
+      {
+        text: "See src/markupsafe/__init__.py (lines 45–47) for details.",
+        label: "src/markupsafe/__init__.py (lines 45–47)",
+        start: 45,
+        end: 47,
+      },
+      {
+        text: "See src/markupsafe/__init__.py lines 45 to 47 for details.",
+        label: "src/markupsafe/__init__.py lines 45 to 47",
+        start: 45,
+        end: 47,
+      },
+      {
+        text: "See src/markupsafe/__init__.py:45-47 for details.",
+        label: "src/markupsafe/__init__.py:45-47",
+        start: 45,
+        end: 47,
+      },
+      {
+        text: "See src/markupsafe/__init__.py#L45-L47 for details.",
+        label: "src/markupsafe/__init__.py#L45-L47",
+        start: 45,
+        end: 47,
+      },
+      {
+        text: "See src/markupsafe/__init__.py L45 for details.",
+        label: "src/markupsafe/__init__.py L45",
+        start: 45,
+        end: 45,
+      },
+    ];
+
+    for (const fmt of formats) {
+      const output = linkifyInlineCitations(fmt.text, "repo-1", chunkSources);
+      const expectedUrl = `/repo/repo-1/files?path=src%2Fmarkupsafe%2F__init__.py&start=${fmt.start}&end=${fmt.end}`;
+      assert.equal(output, `See [${fmt.label}](${expectedUrl}) for details.`);
+      assert.ok(!output.includes("start=1&end=60"), `Unexpected fallback in: ${output}`);
+    }
+
+    // Bare path with no explicit line numbers should still use the chunk's 1–60 range
+    const bareOutput = linkifyInlineCitations(
+      "Check `src/markupsafe/__init__.py` for the implementation.",
+      "repo-1",
+      chunkSources
+    );
+    assert.equal(
+      bareOutput,
+      "Check [`src/markupsafe/__init__.py`](/repo/repo-1/files?path=src%2Fmarkupsafe%2F__init__.py&start=1&end=60) for the implementation."
+    );
+  });
+
   it("ignores unindexed/hallucinated file paths outside structured RAG sources", () => {
     const input = "Check src/missing/unknown.py (lines 1-10) and ../secrets.py (line 2).";
     const output = linkifyInlineCitations(input, "repo-1", SAMPLE_SOURCES);
