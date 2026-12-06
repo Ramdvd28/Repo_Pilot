@@ -87,8 +87,13 @@ export function FileTree({ files, selectedPath, onSelectFile }: FileTreeProps) {
         return a.isFolder ? -1 : 1;
       });
 
-      // Default expand root-level folders if not manually toggled
-      const isExpanded = expandedFolders[node.path] ?? (depth < 1 || searchQuery.length > 0);
+      // Default expand root-level folders and ancestors of selectedPath if not manually toggled
+      const isAncestorOfSelected = Boolean(
+        selectedPath && node.path && selectedPath.startsWith(`${node.path}/`)
+      );
+      const isExpanded =
+        expandedFolders[node.path] ??
+        (depth < 1 || searchQuery.length > 0 || isAncestorOfSelected);
 
       return (
         <div key={node.path || "root"}>

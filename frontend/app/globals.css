@@ -111,3 +111,15 @@ body {
   border-width: 0 2px 2px 0;
   transform: rotate(45deg);
 }
+
+/* Monaco cited line highlighting */
+.monaco-cited-line {
+  background-color: rgba(6, 182, 212, 0.16) !important;
+  border-top: 1px solid rgba(34, 211, 238, 0.18);
+  border-bottom: 1px solid rgba(34, 211, 238, 0.18);
+}
+
+.monaco-cited-line-gutter {
+  border-left: 3px solid #22d3ee !important;
+  margin-left: 2px;
+}

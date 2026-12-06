@@ -1,14 +1,21 @@
 "use client";
 
-import { useState } from "react";
-import Editor from "@monaco-editor/react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Editor, { type OnMount } from "@monaco-editor/react";
 import { Check, Copy, FileCode, Layers } from "lucide-react";
+import { clampLineRange } from "@/lib/citations";
+
+type MonacoEditorInstance = Parameters<OnMount>[0];
+type MonacoNamespace = Parameters<OnMount>[1];
+type DecorationsCollection = ReturnType<MonacoEditorInstance["createDecorationsCollection"]>;
 
 interface CodeViewerProps {
   filePath: string;
   language?: string;
   content: string;
   readOnly?: boolean;
+  startLine?: number | null;
+  endLine?: number | null;
 }
 
 const MONACO_LANGUAGE_MAP: Record<string, string> = {
@@ -31,11 +38,69 @@ const MONACO_LANGUAGE_MAP: Record<string, string> = {
   Dockerfile: "dockerfile",
 };
 
-export function CodeViewer({ filePath, language, content }: CodeViewerProps) {
+export function CodeViewer({
+  filePath,
+  language,
+  content,
+  startLine,
+  endLine,
+}: CodeViewerProps) {
   const [copied, setCopied] = useState(false);
+  const editorRef = useRef<MonacoEditorInstance | null>(null);
+  const monacoRef = useRef<MonacoNamespace | null>(null);
+  const decorationsRef = useRef<DecorationsCollection | null>(null);
 
   const monacoLang = (language && MONACO_LANGUAGE_MAP[language]) || "plaintext";
   const lineCount = content ? content.split("\n").length : 0;
+  const clampedRange = clampLineRange(startLine, endLine, lineCount);
+
+  const applyHighlightAndScroll = useCallback(() => {
+    const editor = editorRef.current;
+    const monaco = monacoRef.current;
+    if (!editor || !monaco) return;
+
+    decorationsRef.current?.clear();
+    decorationsRef.current = null;
+
+    const model = editor.getModel();
+    const totalLines = model ? model.getLineCount() : lineCount;
+    const range = clampLineRange(startLine, endLine, totalLines);
+    if (!range) return;
+
+    decorationsRef.current = editor.createDecorationsCollection([
+      {
+        range: new monaco.Range(range.startLine, 1, range.endLine, 1),
+        options: {
+          isWholeLine: true,
+          className: "monaco-cited-line",
+          linesDecorationsClassName: "monaco-cited-line-gutter",
+        },
+      },
+    ]);
+
+    editor.revealLineInCenter(range.startLine);
+    editor.setPosition({ lineNumber: range.startLine, column: 1 });
+  }, [startLine, endLine, lineCount]);
+
+  const handleEditorMount: OnMount = useCallback(
+    (editor, monaco) => {
+      editorRef.current = editor;
+      monacoRef.current = monaco;
+      applyHighlightAndScroll();
+    },
+    [applyHighlightAndScroll]
+  );
+
+  useEffect(() => {
+    applyHighlightAndScroll();
+  }, [applyHighlightAndScroll, filePath, content]);
+
+  useEffect(() => {
+    return () => {
+      decorationsRef.current?.clear();
+      decorationsRef.current = null;
+    };
+  }, []);
 
   const handleCopy = () => {
     navigator.clipboard.writeText(content);
@@ -53,6 +118,13 @@ export function CodeViewer({ filePath, language, content }: CodeViewerProps) {
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
+          {clampedRange && (
+            <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-mono font-medium">
+              {clampedRange.startLine === clampedRange.endLine
+                ? `Line ${clampedRange.startLine}`
+                : `Lines ${clampedRange.startLine}–${clampedRange.endLine}`}
+            </span>
+          )}
           {language && (
             <span className="px-2 py-0.5 rounded bg-blue-500/10 text-cyan-300 border border-cyan-500/20 font-mono font-medium">
               {language}
@@ -86,6 +158,7 @@ export function CodeViewer({ filePath, language, content }: CodeViewerProps) {
           language={monacoLang}
           value={content}
           theme="vs-dark"
+          onMount={handleEditorMount}
           options={{
             readOnly: true,
             minimap: { enabled: true },

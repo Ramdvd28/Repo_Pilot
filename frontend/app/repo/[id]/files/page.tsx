@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import {
+  AlertTriangle,
   Compass,
   FileCode,
   FolderTree,
@@ -20,36 +21,68 @@ import { Repository, RepoFile, IngestionSummary, CodeChunk } from "@/types/repo"
 import { FileTree } from "@/components/FileTree";
 import { CodeViewer } from "@/components/CodeViewer";
 import { RepoNotFound } from "@/components/RepoNotFound";
+import {
+  isSafeRepoFilePath,
+  normalizeRepoPath,
+  parseLineRange,
+  type LineRange,
+} from "@/lib/citations";
 
-export default function FileExplorerPage() {
+function FileExplorerContent() {
   const params = useParams();
+  const searchParams = useSearchParams();
   const repoId = params.id as string;
+
+  const requestedPathRaw = searchParams.get("path");
+  const requestedStartRaw = searchParams.get("start");
+  const requestedEndRaw = searchParams.get("end");
 
   const [repo, setRepo] = useState<Repository | null>(null);
   const [files, setFiles] = useState<RepoFile[]>([]);
   const [selectedFile, setSelectedFile] = useState<RepoFile | null>(null);
   const [fileContent, setFileContent] = useState<string>("");
   const [chunks, setChunks] = useState<CodeChunk[]>([]);
-  
+  const [highlightRange, setHighlightRange] = useState<LineRange | null>(null);
+  const [citationWarning, setCitationWarning] = useState<string | null>(null);
+
   const [loading, setLoading] = useState(true);
   const [ingesting, setIngesting] = useState(false);
   const [loadingContent, setLoadingContent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ingestionResult, setIngestionResult] = useState<IngestionSummary | null>(null);
   const ingestInFlightRef = useRef(false);
+  const lastHandledQueryRef = useRef<string | null>(null);
+  const selectedFilePathRef = useRef<string | null>(null);
 
-  const loadData = async () => {
+  const loadFileContent = useCallback(
+    async (file: RepoFile) => {
+      selectedFilePathRef.current = file.file_path;
+      setSelectedFile(file);
+      setLoadingContent(true);
+      try {
+        const resp = await api.getFileContent(repoId, file.file_path);
+        setFileContent(resp.content);
+
+        // Fetch chunks for selected file
+        const chunkData = await api.getRepoChunks(repoId, file.file_path);
+        setChunks(chunkData);
+      } catch (err) {
+        setFileContent(`// Error loading file content for ${file.file_path}`);
+      } finally {
+        setLoadingContent(false);
+      }
+    },
+    [repoId]
+  );
+
+  const loadData = useCallback(async () => {
     try {
       const repoData = await api.getRepo(repoId);
       setRepo(repoData);
 
       const filesData = await api.getRepoFiles(repoId);
       setFiles(filesData);
-
-      // Auto-select first file if available and none selected
-      if (filesData.length > 0 && !selectedFile) {
-        handleSelectFile(filesData[0]);
-      }
+      lastHandledQueryRef.current = null;
       setLoading(false);
     } catch (err) {
       setLoading(false);
@@ -59,29 +92,84 @@ export default function FileExplorerPage() {
         setError("Failed to load repository files.");
       }
     }
-  };
+  }, [repoId]);
 
   useEffect(() => {
     if (repoId) {
       loadData();
     }
-  }, [repoId]);
+  }, [repoId, loadData]);
 
-  const handleSelectFile = async (file: RepoFile) => {
-    setSelectedFile(file);
-    setLoadingContent(true);
-    try {
-      const resp = await api.getFileContent(repoId, file.file_path);
-      setFileContent(resp.content);
+  // Resolve requested file & line range from URL query parameters (?path=...&start=...&end=...)
+  useEffect(() => {
+    if (loading) return;
 
-      // Fetch chunks for selected file
-      const chunkData = await api.getRepoChunks(repoId, file.file_path);
-      setChunks(chunkData);
-    } catch (err) {
-      setFileContent(`// Error loading file content for ${file.file_path}`);
-    } finally {
-      setLoadingContent(false);
+    const queryKey = `${requestedPathRaw ?? ""}|${requestedStartRaw ?? ""}|${requestedEndRaw ?? ""}`;
+    if (lastHandledQueryRef.current === queryKey) return;
+    lastHandledQueryRef.current = queryKey;
+
+    if (files.length === 0) {
+      if (requestedPathRaw) {
+        setCitationWarning(
+          `Cannot open cited file "${requestedPathRaw}" because repository files have not been indexed yet.`
+        );
+      }
+      return;
     }
+
+    if (requestedPathRaw) {
+      if (!isSafeRepoFilePath(requestedPathRaw)) {
+        setCitationWarning(`Invalid cited file path requested: "${requestedPathRaw}".`);
+        setHighlightRange(null);
+        if (!selectedFilePathRef.current) {
+          loadFileContent(files[0]);
+        }
+        return;
+      }
+
+      const normalizedTarget = normalizeRepoPath(requestedPathRaw);
+      const matchedFile = files.find(
+        (f) => normalizeRepoPath(f.file_path) === normalizedTarget
+      );
+
+      if (!matchedFile) {
+        setCitationWarning(
+          `Cited file "${normalizedTarget}" was not found in indexed repository files.`
+        );
+        setHighlightRange(null);
+        if (!selectedFilePathRef.current) {
+          loadFileContent(files[0]);
+        }
+        return;
+      }
+
+      setCitationWarning(null);
+      const parsedRange = parseLineRange(requestedStartRaw, requestedEndRaw);
+      setHighlightRange(parsedRange);
+
+      if (selectedFilePathRef.current !== matchedFile.file_path) {
+        loadFileContent(matchedFile);
+      }
+      return;
+    }
+
+    if (!selectedFilePathRef.current) {
+      setHighlightRange(null);
+      loadFileContent(files[0]);
+    }
+  }, [
+    loading,
+    files,
+    requestedPathRaw,
+    requestedStartRaw,
+    requestedEndRaw,
+    loadFileContent,
+  ]);
+
+  const handleSelectFile = (file: RepoFile) => {
+    setCitationWarning(null);
+    setHighlightRange(null);
+    loadFileContent(file);
   };
 
   const handleIngest = async () => {
@@ -179,6 +267,23 @@ export default function FileExplorerPage() {
         </div>
       )}
 
+      {/* Citation Warning Banner */}
+      {citationWarning && (
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>{citationWarning}</span>
+          </div>
+          <button
+            onClick={() => setCitationWarning(null)}
+            className="text-gray-400 hover:text-white"
+            aria-label="Dismiss warning"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {/* Main Workspace Layout */}
       {files.length === 0 ? (
         <div className="bg-surface/60 border border-border/80 rounded-2xl p-16 text-center space-y-4">
@@ -227,6 +332,8 @@ export default function FileExplorerPage() {
                     filePath={selectedFile.file_path}
                     language={selectedFile.language}
                     content={fileContent}
+                    startLine={highlightRange?.startLine}
+                    endLine={highlightRange?.endLine}
                   />
                 )}
               </div>
@@ -240,5 +347,20 @@ export default function FileExplorerPage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function FileExplorerPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex flex-col items-center justify-center min-h-[60vh] space-y-4">
+          <Loader2 className="w-10 h-10 text-cyan-400 animate-spin" />
+          <p className="text-sm text-gray-400">Loading File Explorer...</p>
+        </div>
+      }
+    >
+      <FileExplorerContent />
+    </Suspense>
   );
 }

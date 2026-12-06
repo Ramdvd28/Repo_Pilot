@@ -1,6 +1,7 @@
 "use client";
 
 import React, { memo } from "react";
+import Link from "next/link";
 import ReactMarkdown, { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -9,6 +10,8 @@ import rehypeRaw from "rehype-raw";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { MermaidDiagram } from "./MermaidDiagram";
+import type { ChunkSource } from "@/types/repo";
+import { linkifyInlineCitations } from "@/lib/citations";
 
 interface MarkdownRendererProps {
   content: string;
@@ -16,6 +19,10 @@ interface MarkdownRendererProps {
   className?: string;
   /** Compact mode reduces heading sizes (useful for chat bubbles) */
   compact?: boolean;
+  /** Optional repository ID to enable clickable inline source citations */
+  repoId?: string;
+  /** Optional RAG sources used to validate inline file citations */
+  sources?: ChunkSource[];
 }
 
 /* ---------- custom components for react-markdown ---------- */
@@ -101,16 +108,30 @@ function buildComponents(compact: boolean): Components {
     ),
 
     /* ---- Links & Images ---- */
-    a: ({ href, children }) => (
-      <a
-        href={href}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 decoration-cyan-500/40 transition-colors"
-      >
-        {children}
-      </a>
-    ),
+    a: ({ href, children }) => {
+      if (href && href.startsWith("/repo/")) {
+        return (
+          <Link
+            href={href}
+            className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 decoration-cyan-500/50 hover:decoration-cyan-300 transition-colors"
+            title="Open cited file in File Explorer"
+          >
+            {children}
+          </Link>
+        );
+      }
+
+      return (
+        <a
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 decoration-cyan-500/40 transition-colors"
+        >
+          {children}
+        </a>
+      );
+    },
     img: ({ src, alt }) => (
       <span className="block my-4">
         {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -200,8 +221,14 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   className = "",
   compact = false,
+  repoId,
+  sources,
 }: MarkdownRendererProps) {
   const components = React.useMemo(() => buildComponents(compact), [compact]);
+  const processedContent = React.useMemo(
+    () => linkifyInlineCitations(content, repoId, sources),
+    [content, repoId, sources]
+  );
 
   return (
     <div className={`markdown-body ${className}`}>
@@ -210,7 +237,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         rehypePlugins={[rehypeKatex, rehypeRaw]}
         components={components}
       >
-        {content}
+        {processedContent}
       </ReactMarkdown>
     </div>
   );

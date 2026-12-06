@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { createRequire } from "node:module";
+import path from "node:path";
+
+const require = createRequire(import.meta.url);
+const citationsPath = process.env.CITATIONS_MODULE_PATH;
+if (!citationsPath) {
+  throw new Error(
+    "CITATIONS_MODULE_PATH must be set (run tests via `npm test` / `node tests/run.mjs`)."
+  );
+}
+
+const {
+  buildFileCitationUrl,
+  clampLineRange,
+  findMatchingSource,
+  isSafeRepoFilePath,
+  linkifyInlineCitations,
+  normalizeRepoPath,
+  parseLineRange,
+} = require(path.resolve(citationsPath));
+
+const SAMPLE_SOURCES = [
+  {
+    file_path: "src/markupsafe/__init__.py",
+    start_line: 10,
+    end_line: 22,
+    language: "python",
+    symbol_name: "Markup",
+    snippet: "class Markup(str): ...",
+  },
+  {
+    file_path: "src/markupsafe/__init__.py",
+    start_line: 24,
+    end_line: 40,
+    language: "python",
+    symbol_name: "escape",
+    snippet: "def escape(s): ...",
+  },
+  {
+    file_path: "README.md",
+    start_line: 1,
+    end_line: 15,
+    language: "markdown",
+  },
+];
+
+describe("citation path safety and deep-link URL builder", () => {
+  it("normalizes and validates safe repository file paths", () => {
+    assert.equal(normalizeRepoPath("./src\\markupsafe\\__init__.py"), "src/markupsafe/__init__.py");
+    assert.equal(isSafeRepoFilePath("src/markupsafe/__init__.py"), true);
+    assert.equal(isSafeRepoFilePath("./README.md"), true);
+
+    assert.equal(isSafeRepoFilePath("../secrets.env"), false);
+    assert.equal(isSafeRepoFilePath("src/../../etc/passwd"), false);
+    assert.equal(isSafeRepoFilePath("/etc/passwd"), false);
+    assert.equal(isSafeRepoFilePath("https://example.com/file.py"), false);
+    assert.equal(isSafeRepoFilePath("   "), false);
+    assert.equal(isSafeRepoFilePath(null), false);
+  });
+
+  it("builds valid /repo/{id}/files deep-link URLs with encoded path and line range", () => {
+    const url = buildFileCitationUrl("repo-123", "src/markupsafe/__init__.py", 24, 40);
+    assert.equal(
+      url,
+      "/repo/repo-123/files?path=src%2Fmarkupsafe%2F__init__.py&start=24&end=40"
+    );
+  });
+
+  it("returns null for invalid file paths when building URLs", () => {
+    assert.equal(buildFileCitationUrl("repo-123", "../evil.py", 1, 5), null);
+    assert.equal(buildFileCitationUrl("", "README.md", 1, 5), null);
+  });
+});
+
+describe("line range parsing and clamping", () => {
+  it("parses valid positive ranges and falls back cleanly", () => {
+    assert.deepEqual(parseLineRange("24", "40"), { startLine: 24, endLine: 40 });
+    assert.deepEqual(parseLineRange("24", null), { startLine: 24, endLine: 24 });
+    assert.deepEqual(parseLineRange("50", "20"), { startLine: 50, endLine: 50 });
+    assert.deepEqual(parseLineRange("invalid", null, 10, 22), {
+      startLine: 10,
+      endLine: 22,
+    });
+    assert.equal(parseLineRange("0", "5"), null);
+    assert.equal(parseLineRange("-3", "5"), null);
+  });
+
+  it("clamps out-of-range line numbers cleanly to file bounds", () => {
+    assert.deepEqual(clampLineRange(24, 40, 100), { startLine: 24, endLine: 40 });
+    assert.deepEqual(clampLineRange(80, 999, 100), { startLine: 80, endLine: 100 });
+    assert.deepEqual(clampLineRange(500, 600, 100), { startLine: 100, endLine: 100 });
+    assert.equal(clampLineRange(1, 10, 0), null);
+    assert.equal(clampLineRange(null, null, 100), null);
+  });
+});
+
+describe("RAG source matching and inline markdown linkification", () => {
+  it("selects the overlapping chunk when multiple chunks exist in the same file", () => {
+    const first = findMatchingSource("src/markupsafe/__init__.py", SAMPLE_SOURCES, 12, 18);
+    const second = findMatchingSource("src/markupsafe/__init__.py", SAMPLE_SOURCES, 28, 35);
+    assert.equal(first?.symbol_name, "Markup");
+    assert.equal(second?.symbol_name, "escape");
+  });
+
+  it("linkifies inline citations with en-dash, hyphen, or colon notation", () => {
+    const input =
+      "See src/markupsafe/__init__.py (lines 24–40) and `src/markupsafe/__init__.py`:10-22 for details.";
+    const output = linkifyInlineCitations(input, "repo-1", SAMPLE_SOURCES);
+
+    assert.match(
+      output,
+      /\[src\/markupsafe\/__init__\.py \(lines 24–40\)\]\(\/repo\/repo-1\/files\?path=src%2Fmarkupsafe%2F__init__\.py&start=24&end=40\)/
+    );
+    assert.match(
+      output,
+      /\[`src\/markupsafe\/__init__\.py`:10-22\]\(\/repo\/repo-1\/files\?path=src%2Fmarkupsafe%2F__init__\.py&start=10&end=22\)/
+    );
+  });
+
+  it("supports multiple citations pointing to the same file with different line ranges", () => {
+    const input =
+      "Compare src/markupsafe/__init__.py (lines 10-22) with src/markupsafe/__init__.py (lines 24-40).";
+    const output = linkifyInlineCitations(input, "repo-1", SAMPLE_SOURCES);
+
+    assert.ok(output.includes("&start=10&end=22)"));
+    assert.ok(output.includes("&start=24&end=40)"));
+  });
+
+  it("ignores unindexed/hallucinated file paths outside structured RAG sources", () => {
+    const input = "Check src/missing/unknown.py (lines 1-10) and ../secrets.py (line 2).";
+    const output = linkifyInlineCitations(input, "repo-1", SAMPLE_SOURCES);
+    assert.equal(output, input);
+  });
+
+  it("preserves fenced code blocks, existing markdown links, and external URLs", () => {
+    const input = [
+      "Visit [External Docs](https://palletsprojects.com) or https://example.com/src/markupsafe/__init__.py.",
+      "",
+      "```python",
+      "# src/markupsafe/__init__.py (lines 24-40)",
+      "escape('hello')",
+      "```",
+      "",
+      "Also see `README.md`.",
+    ].join("\n");
+
+    const output = linkifyInlineCitations(input, "repo-1", SAMPLE_SOURCES);
+    assert.ok(output.includes("[External Docs](https://palletsprojects.com)"));
+    assert.ok(output.includes("https://example.com/src/markupsafe/__init__.py."));
+    assert.ok(output.includes("# src/markupsafe/__init__.py (lines 24-40)\nescape('hello')"));
+    assert.ok(
+      output.includes(
+        "[`README.md`](/repo/repo-1/files?path=README.md&start=1&end=15)"
+      )
+    );
+  });
+});

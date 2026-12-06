@@ -1,15 +1,18 @@
 "use client";
 
 import { useState } from "react";
-import { Bot, User, ChevronDown, ChevronUp, FileCode, Layers } from "lucide-react";
+import Link from "next/link";
+import { Bot, User, ChevronDown, ChevronUp, FileCode, ExternalLink } from "lucide-react";
 import { ChatMessage, ChunkSource } from "@/types/repo";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { buildFileCitationUrl } from "@/lib/citations";
 
 interface ChatMessageItemProps {
   message: ChatMessage;
+  repoId?: string;
 }
 
-export function ChatMessageItem({ message }: ChatMessageItemProps) {
+export function ChatMessageItem({ message, repoId }: ChatMessageItemProps) {
   const [showSources, setShowSources] = useState(false);
   const isUser = message.role === "user";
 
@@ -46,7 +49,12 @@ export function ChatMessageItem({ message }: ChatMessageItemProps) {
             {message.content}
           </div>
         ) : (
-          <MarkdownRenderer content={message.content} compact />
+          <MarkdownRenderer
+            content={message.content}
+            compact
+            repoId={repoId}
+            sources={message.sources}
+          />
         )}
 
         {/* Source Citations Accordion (Assistant Only) */}
@@ -63,32 +71,65 @@ export function ChatMessageItem({ message }: ChatMessageItemProps) {
 
             {showSources && (
               <div className="mt-3 space-y-2">
-                {message.sources.map((src: ChunkSource, idx: number) => (
-                  <div
-                    key={idx}
-                    className="p-3 rounded-xl bg-gray-900/90 border border-border text-xs space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between text-gray-300 font-mono">
-                      <span className="font-semibold text-cyan-300 flex items-center gap-1">
-                        <FileCode className="w-3 h-3 text-cyan-400" />
-                        {src.file_path}
-                      </span>
-                      <span className="text-gray-500">
-                        Lines {src.start_line}-{src.end_line}
-                      </span>
-                    </div>
-                    {src.symbol_name && (
-                      <div className="text-[10px] font-mono text-violet-300">
-                        Symbol: {src.symbol_name}
+                {message.sources.map((src: ChunkSource, idx: number) => {
+                  const citationUrl = repoId
+                    ? buildFileCitationUrl(
+                        repoId,
+                        src.file_path,
+                        src.start_line,
+                        src.end_line
+                      )
+                    : null;
+
+                  const cardContent = (
+                    <>
+                      <div className="flex items-center justify-between gap-2 text-gray-300 font-mono">
+                        <span className="font-semibold text-cyan-300 group-hover:text-cyan-200 flex items-center gap-1.5 truncate">
+                          <FileCode className="w-3 h-3 text-cyan-400 shrink-0" />
+                          <span className="truncate">{src.file_path}</span>
+                          {citationUrl && (
+                            <ExternalLink className="w-3 h-3 text-cyan-400/70 group-hover:text-cyan-300 shrink-0" />
+                          )}
+                        </span>
+                        <span className="text-gray-400 shrink-0">
+                          Lines {src.start_line}-{src.end_line}
+                        </span>
                       </div>
-                    )}
-                    {src.snippet && (
-                      <pre className="p-2 rounded bg-black/50 text-[11px] font-mono text-gray-400 overflow-x-auto border border-border/40 max-h-24">
-                        {src.snippet}
-                      </pre>
-                    )}
-                  </div>
-                ))}
+                      {src.symbol_name && (
+                        <div className="text-[10px] font-mono text-violet-300">
+                          Symbol: {src.symbol_name}
+                        </div>
+                      )}
+                      {src.snippet && (
+                        <pre className="p-2 rounded bg-black/50 text-[11px] font-mono text-gray-400 overflow-x-auto border border-border/40 max-h-24">
+                          {src.snippet}
+                        </pre>
+                      )}
+                    </>
+                  );
+
+                  if (citationUrl) {
+                    return (
+                      <Link
+                        key={idx}
+                        href={citationUrl}
+                        title={`Open ${src.file_path} (Lines ${src.start_line}-${src.end_line}) in File Explorer`}
+                        className="group block p-3 rounded-xl bg-gray-900/90 hover:bg-gray-800/90 border border-border hover:border-cyan-500/50 text-xs space-y-1.5 transition-all cursor-pointer"
+                      >
+                        {cardContent}
+                      </Link>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={idx}
+                      className="p-3 rounded-xl bg-gray-900/90 border border-border text-xs space-y-1.5"
+                    >
+                      {cardContent}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

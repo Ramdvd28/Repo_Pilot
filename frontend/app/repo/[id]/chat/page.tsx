@@ -221,7 +221,7 @@ export default function RepositoryChatPage() {
         ) : (
           <div className="space-y-4 mb-4 overflow-y-auto max-h-[600px] pr-2">
             {messages.map((msg) => (
-              <ChatMessageItem key={msg.id} message={msg} />
+              <ChatMessageItem key={msg.id} message={msg} repoId={repoId} />
             ))}
             {sending && (
               <div className="flex items-center gap-3 p-4 rounded-2xl bg-surface/90 border border-border text-xs text-cyan-400">
