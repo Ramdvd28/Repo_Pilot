@@ -153,6 +153,26 @@ export interface SecurityFinding {
   ai_explanation?: string;
 }
 
+export type SecurityScanStatusValue =
+  | "never_scanned"
+  | "completed_clean"
+  | "completed_with_findings"
+  | "failed";
+
+export interface SecurityScanStatusResponse {
+  repository_id: string;
+  status: SecurityScanStatusValue;
+  total_findings: number;
+  counts: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+  };
+  last_scanned_at?: string | null;
+  error_message?: string | null;
+}
+
 export interface SecurityScanSummaryResponse {
   repository_id: string;
   total_findings: number;
@@ -163,6 +183,9 @@ export interface SecurityScanSummaryResponse {
     low: number;
   };
   findings: SecurityFinding[];
+  scan_status?: string;
+  scanned_at?: string | null;
+  error_message?: string | null;
 }
 
 export interface QualityFinding {

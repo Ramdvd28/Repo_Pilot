@@ -13,6 +13,7 @@ import {
   CodeReviewResponse,
   PrGenerateResponse,
   SecurityFinding,
+  SecurityScanStatusResponse,
   SecurityScanSummaryResponse,
   QualityFinding,
   ArchitectureGraphResponse,
@@ -197,6 +198,10 @@ export const api = {
     return fetchJson<SecurityScanSummaryResponse>(`${API_BASE_URL}/api/v1/repos/${repoId}/security/scan`, {
       method: "POST",
     });
+  },
+
+  async getSecurityScanStatus(repoId: string): Promise<SecurityScanStatusResponse> {
+    return fetchJson<SecurityScanStatusResponse>(`${API_BASE_URL}/api/v1/repos/${repoId}/security/status`);
   },
 
   async getSecurityFindings(repoId: string, severity?: string): Promise<SecurityFinding[]> {

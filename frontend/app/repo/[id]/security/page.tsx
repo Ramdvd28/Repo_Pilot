@@ -18,7 +18,11 @@ import {
   Layers,
 } from "lucide-react";
 import { api, ApiError } from "@/services/api";
-import { Repository, SecurityFinding, SecurityScanSummaryResponse } from "@/types/repo";
+import {
+  Repository,
+  SecurityFinding,
+  SecurityScanStatusValue,
+} from "@/types/repo";
 import { SecurityFindingCard } from "@/components/SecurityFindingCard";
 import { RepoNotFound } from "@/components/RepoNotFound";
 
@@ -29,36 +33,40 @@ export default function SecurityAnalysisPage() {
   const [repo, setRepo] = useState<Repository | null>(null);
   const [findings, setFindings] = useState<SecurityFinding[]>([]);
   const [counts, setCounts] = useState({ critical: 0, high: 0, medium: 0, low: 0 });
+  const [scanStatus, setScanStatus] = useState<SecurityScanStatusValue>("never_scanned");
+  const [lastScannedAt, setLastScannedAt] = useState<string | null>(null);
   const [selectedSeverity, setSelectedSeverity] = useState<string>("all");
 
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
 
   const loadSecurityData = async (severityFilter?: string) => {
     try {
       const repoData = await api.getRepo(repoId);
       setRepo(repoData);
+      setLoadError(null);
 
       const filterVal = severityFilter && severityFilter !== "all" ? severityFilter : undefined;
-      const findingsData = await api.getSecurityFindings(repoId, filterVal);
-      setFindings(findingsData);
+      const [statusData, findingsData] = await Promise.all([
+        api.getSecurityScanStatus(repoId),
+        api.getSecurityFindings(repoId, filterVal),
+      ]);
 
-      // Calculate counts
-      const c = { critical: 0, high: 0, medium: 0, low: 0 };
-      findingsData.forEach((f) => {
-        const s = f.severity.toLowerCase() as keyof typeof c;
-        if (s in c) c[s]++;
-      });
-      setCounts(c);
+      setScanStatus(statusData.status);
+      setCounts(statusData.counts);
+      setLastScannedAt(statusData.last_scanned_at ?? null);
+      setScanError(statusData.status === "failed" ? statusData.error_message || "Security scan failed." : null);
+      setFindings(findingsData);
 
       setLoading(false);
     } catch (err) {
       setLoading(false);
       if (err instanceof ApiError) {
-        setError(err.message);
+        setLoadError(err.message);
       } else {
-        setError("Failed to load security analysis data.");
+        setLoadError("Failed to load security analysis data.");
       }
     }
   };
@@ -71,16 +79,30 @@ export default function SecurityAnalysisPage() {
 
   const handleRunScan = async () => {
     setScanning(true);
-    setError(null);
+    setScanError(null);
     try {
       const scanSummary = await api.runSecurityScan(repoId);
-      setFindings(scanSummary.findings);
       setCounts(scanSummary.counts);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.message);
+      setLastScannedAt(scanSummary.scanned_at ?? new Date().toISOString());
+      setScanStatus(
+        scanSummary.total_findings > 0 ? "completed_with_findings" : "completed_clean"
+      );
+
+      if (selectedSeverity !== "all") {
+        setFindings(
+          scanSummary.findings.filter(
+            (f) => f.severity.toLowerCase() === selectedSeverity.toLowerCase()
+          )
+        );
       } else {
-        setError("Security scan failed to complete.");
+        setFindings(scanSummary.findings);
+      }
+    } catch (err) {
+      setScanStatus("failed");
+      if (err instanceof ApiError) {
+        setScanError(err.message);
+      } else {
+        setScanError("Security scan failed to complete.");
       }
     } finally {
       setScanning(false);
@@ -96,8 +118,8 @@ export default function SecurityAnalysisPage() {
     );
   }
 
-  if (error || !repo) {
-    return <RepoNotFound repoId={repoId} message={error} onRetry={() => loadSecurityData(selectedSeverity)} />;
+  if (loadError || !repo) {
+    return <RepoNotFound repoId={repoId} message={loadError} onRetry={() => loadSecurityData(selectedSeverity)} />;
   }
 
   return (
@@ -117,7 +139,7 @@ export default function SecurityAnalysisPage() {
               <span>{repo?.owner} / {repo?.name} — Security & Code-Quality Analysis</span>
             </h1>
             <p className="text-xs text-gray-400">
-              Deterministic static security rules (Semgrep, Bandit, OSV-Scanner) with AI vulnerability explanations
+              Built-in Static Rules and Dependency Version Checks with AI remediation guidance
             </p>
           </div>
         </div>
@@ -141,7 +163,23 @@ export default function SecurityAnalysisPage() {
         </button>
       </div>
 
-      {error && <p className="text-xs text-rose-400 pl-2">{error}</p>}
+      {scanError && (
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-white">Security Scan Failed:</strong> {scanError}
+            </div>
+          </div>
+          <button
+            onClick={handleRunScan}
+            disabled={scanning}
+            className="px-3 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white font-semibold shrink-0 disabled:opacity-50"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Severity Counters & Tool Badges */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -175,11 +213,21 @@ export default function SecurityAnalysisPage() {
       </div>
 
       {/* Static Tools Integrated Row */}
-      <div className="flex items-center gap-3 p-3.5 rounded-xl bg-gray-900/80 border border-border text-xs text-gray-400">
-        <span className="font-semibold text-gray-300 uppercase tracking-wider">Integrated Static Tools:</span>
-        <span className="px-2.5 py-0.5 rounded bg-blue-500/10 text-cyan-300 border border-cyan-500/20 font-mono">Semgrep</span>
-        <span className="px-2.5 py-0.5 rounded bg-violet-500/10 text-violet-300 border border-violet-500/20 font-mono">Bandit</span>
-        <span className="px-2.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono">OSV-Scanner</span>
+      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-gray-900/80 border border-border text-xs text-gray-400">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="font-semibold text-gray-300 uppercase tracking-wider">Active Security Checks:</span>
+          <span className="px-2.5 py-0.5 rounded bg-blue-500/10 text-cyan-300 border border-cyan-500/20 font-mono">
+            Built-in Static Rules
+          </span>
+          <span className="px-2.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono">
+            Dependency Version Checks
+          </span>
+        </div>
+        {lastScannedAt && (
+          <span className="text-[11px] text-gray-400 font-mono">
+            Last scanned: {new Date(lastScannedAt).toLocaleString()}
+          </span>
+        )}
       </div>
 
       {/* Severity Filter Tabs */}
@@ -205,26 +253,86 @@ export default function SecurityAnalysisPage() {
         ))}
       </div>
 
-      {/* Findings List */}
+      {/* Findings List & Scan Status Empty States */}
       {findings.length === 0 ? (
-        <div className="bg-surface/60 border border-border/80 rounded-2xl p-16 text-center space-y-4">
-          <div className="w-14 h-14 rounded-2xl bg-rose-600/10 border border-rose-500/30 flex items-center justify-center mx-auto text-rose-400">
-            <Shield className="w-7 h-7" />
+        scanStatus === "failed" ? (
+          <div className="bg-surface/60 border border-rose-500/30 rounded-2xl p-16 text-center space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-rose-600/10 border border-rose-500/30 flex items-center justify-center mx-auto text-rose-400">
+              <AlertCircle className="w-7 h-7" />
+            </div>
+            <h2 className="text-xl font-bold text-white">Security Scan Failed</h2>
+            <p className="text-sm text-gray-300 max-w-md mx-auto">
+              {scanError || "Unable to complete the repository security scan."}
+            </p>
+            <div>
+              <button
+                onClick={handleRunScan}
+                disabled={scanning}
+                className="px-6 py-3 rounded-xl bg-gradient-to-r from-rose-600 to-amber-500 hover:from-rose-500 text-white font-semibold text-sm transition-all disabled:opacity-50"
+              >
+                {scanning ? "Retrying Scan..." : "Retry Security Scan"}
+              </button>
+            </div>
           </div>
-          <h2 className="text-xl font-bold text-white">No Security Scan Performed Yet</h2>
-          <p className="text-sm text-gray-400 max-w-md mx-auto">
-            Click "Run Security Scan" to audit hardcoded secrets, shell command injections, SQL vectors, and vulnerable dependencies.
-          </p>
-          <div>
-            <button
-              onClick={handleRunScan}
-              disabled={scanning}
-              className="px-6 py-3 rounded-xl bg-gradient-to-r from-rose-600 to-amber-500 hover:from-rose-500 text-white font-semibold text-sm transition-all"
-            >
-              {scanning ? "Scanning Codebase..." : "Run Security Scan Now"}
-            </button>
+        ) : scanStatus === "completed_clean" ? (
+          <div className="bg-surface/60 border border-emerald-500/30 rounded-2xl p-16 text-center space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mx-auto text-emerald-400">
+              <CheckCircle2 className="w-7 h-7" />
+            </div>
+            <h2 className="text-xl font-bold text-white">Scan Completed — 0 Issues Found</h2>
+            <p className="text-sm text-gray-300 max-w-lg mx-auto">
+              RepoPilot&apos;s Built-in Static Rules and Dependency Version Checks scanned this repository and found no security issues.
+            </p>
+            <div>
+              <button
+                onClick={handleRunScan}
+                disabled={scanning}
+                className="px-6 py-3 rounded-xl bg-gray-800 hover:bg-gray-700 border border-border text-white font-semibold text-sm transition-all disabled:opacity-50"
+              >
+                {scanning ? "Scanning Codebase..." : "Re-run Security Scan"}
+              </button>
+            </div>
           </div>
-        </div>
+        ) : scanStatus === "completed_with_findings" && selectedSeverity !== "all" ? (
+          <div className="bg-surface/60 border border-border/80 rounded-2xl p-16 text-center space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-cyan-600/10 border border-cyan-500/30 flex items-center justify-center mx-auto text-cyan-400">
+              <Shield className="w-7 h-7" />
+            </div>
+            <h2 className="text-xl font-bold text-white capitalize">
+              No {selectedSeverity} Severity Findings
+            </h2>
+            <p className="text-sm text-gray-400 max-w-md mx-auto">
+              The latest security scan completed with findings in other severity levels. Switch back to view all findings.
+            </p>
+            <div>
+              <button
+                onClick={() => setSelectedSeverity("all")}
+                className="px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-sm transition-all"
+              >
+                Show All Findings
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="bg-surface/60 border border-border/80 rounded-2xl p-16 text-center space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-rose-600/10 border border-rose-500/30 flex items-center justify-center mx-auto text-rose-400">
+              <Shield className="w-7 h-7" />
+            </div>
+            <h2 className="text-xl font-bold text-white">No Security Scan Performed Yet</h2>
+            <p className="text-sm text-gray-400 max-w-md mx-auto">
+              Click &quot;Run Security Scan&quot; to audit hardcoded secrets, shell command injections, SQL vectors, and known vulnerable dependency versions.
+            </p>
+            <div>
+              <button
+                onClick={handleRunScan}
+                disabled={scanning}
+                className="px-6 py-3 rounded-xl bg-gradient-to-r from-rose-600 to-amber-500 hover:from-rose-500 text-white font-semibold text-sm transition-all disabled:opacity-50"
+              >
+                {scanning ? "Scanning Codebase..." : "Run Security Scan Now"}
+              </button>
+            </div>
+          </div>
+        )
       ) : (
         <div className="space-y-4">
           {findings.map((f, idx) => (

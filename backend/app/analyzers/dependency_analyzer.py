@@ -5,8 +5,9 @@ from typing import List, Dict, Any
 
 class DependencyAnalyzer:
     """
-    OSV-Scanner inspired static package dependency security auditor.
-    Inspects requirements.txt, package.json, etc. for known vulnerable package versions.
+    Built-in manifest dependency version checker.
+    Inspects requirements.txt, package.json, Pipfile, and poetry.lock
+    against known vulnerable package version patterns.
     """
 
     KNOWN_VULNERABLE_PACKAGES = [
@@ -58,7 +59,7 @@ class DependencyAnalyzer:
                     if re.search(vuln["version_regex"], content, re.IGNORECASE):
                         findings.append({
                             "rule_id": vuln["rule_id"],
-                            "tool_name": "OSV-Scanner",
+                            "tool_name": "Dependency Version Checks",
                             "severity": vuln["severity"],
                             "file_path": manifest_name,
                             "line_number": 1,

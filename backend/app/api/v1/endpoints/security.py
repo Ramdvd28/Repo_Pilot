@@ -28,6 +28,20 @@ class SecurityScanSummarySchema(BaseModel):
     total_findings: int
     counts: Dict[str, int]
     findings: List[SecurityFindingSchema]
+    scan_status: str = "completed"
+    scanned_at: Optional[str] = None
+    error_message: Optional[str] = None
+
+
+class SecurityScanStatusSchema(BaseModel):
+    repository_id: str
+    status: str
+    total_findings: int = 0
+    counts: Dict[str, int] = Field(
+        default_factory=lambda: {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    )
+    last_scanned_at: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 class QualityFindingSchema(BaseModel):
@@ -46,11 +60,24 @@ async def run_security_scan(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Triggers static security and code-quality scanning using Semgrep, Bandit,
-    and OSV-Scanner rule sets. Enriches findings with AI remediation guidance.
+    Triggers built-in deterministic static pattern rules and manifest dependency
+    version checks. Enriches detected findings with AI remediation guidance.
     """
     service = SecurityService(db)
     return await service.run_security_scan(repo_id)
+
+
+@router.get("/{repo_id}/security/status", response_model=SecurityScanStatusSchema)
+async def get_security_scan_status(
+    repo_id: str,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Returns persistent scan-completion status for a repository
+    ('never_scanned', 'completed_clean', 'completed_with_findings', or 'failed').
+    """
+    service = SecurityService(db)
+    return await service.get_scan_status(repo_id)
 
 
 @router.get("/{repo_id}/security", response_model=List[SecurityFindingSchema])

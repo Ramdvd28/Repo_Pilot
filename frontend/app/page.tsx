@@ -118,7 +118,7 @@ export default function LandingPage() {
             <div className="p-3.5 rounded-xl dev-card text-left space-y-1">
               <div className="text-[10px] text-zinc-500 uppercase tracking-wider">Security Audit</div>
               <div className="text-sm font-bold text-white flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" /> Semgrep & Bandit
+                <ShieldCheck className="w-4 h-4 text-emerald-400" /> Static &amp; Dep Rules
               </div>
             </div>
 
@@ -172,8 +172,8 @@ export default function LandingPage() {
               icon: ShieldCheck,
               accent: "text-emerald-400",
               title: "Static Security & Secret Audit",
-              description: "Audit hardcoded secrets, shell command injections, SQL vectors, and vulnerable dependencies using Bandit, Semgrep, and OSV-Scanner rules.",
-              badge: "Semgrep + Bandit"
+              description: "Audit hardcoded secrets, shell command injections, SQL vectors, and known vulnerable manifests using built-in static rules and dependency version checks.",
+              badge: "Built-in Static Rules"
             },
             {
               icon: Bug,

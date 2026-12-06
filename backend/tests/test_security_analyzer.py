@@ -24,6 +24,7 @@ def test_security_analyzer_detects_vulnerabilities(tmp_path):
     rule_ids = [f["rule_id"] for f in findings]
     assert "SEMGREP-SECRET-HARDCODED-KEY" in rule_ids
     assert "BANDIT-B102-UNSAFE-EXEC-EVAL" in rule_ids
+    assert all(f["tool_name"] == "Built-in Static Rules" for f in findings)
 
 
 def test_dependency_analyzer_detects_outdated_package(tmp_path):
@@ -40,3 +41,4 @@ def test_dependency_analyzer_detects_outdated_package(tmp_path):
     rule_ids = [f["rule_id"] for f in findings]
     assert "OSV-CVE-2023-32681" in rule_ids
     assert "OSV-CVE-2020-14343" in rule_ids
+    assert all(f["tool_name"] == "Dependency Version Checks" for f in findings)
