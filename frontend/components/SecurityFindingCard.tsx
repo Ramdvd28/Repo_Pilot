@@ -1,15 +1,20 @@
 "use client";
 
 import { useState } from "react";
-import { ShieldAlert, FileCode, ChevronDown, ChevronUp, Sparkles, AlertCircle, AlertTriangle, Info } from "lucide-react";
-import { SecurityFinding } from "@/types/repo";
+import { FileCode, ChevronDown, ChevronUp, Sparkles, AlertCircle, AlertTriangle, Info } from "lucide-react";
+import type { SecurityFinding } from "../types/repo";
+import { MarkdownRenderer } from "./MarkdownRenderer";
 
 interface SecurityFindingCardProps {
   finding: SecurityFinding;
+  defaultExpanded?: boolean;
 }
 
-export function SecurityFindingCard({ finding }: SecurityFindingCardProps) {
-  const [showAiExp, setShowAiExp] = useState(false);
+export function SecurityFindingCard({
+  finding,
+  defaultExpanded = false,
+}: SecurityFindingCardProps) {
+  const [showAiExp, setShowAiExp] = useState(defaultExpanded);
 
   const severityConfig = {
     critical: {
@@ -79,8 +84,12 @@ export function SecurityFindingCard({ finding }: SecurityFindingCardProps) {
           </button>
 
           {showAiExp && (
-            <div className="mt-2 p-3.5 rounded-xl bg-black/60 border border-violet-500/20 text-xs text-violet-200 leading-relaxed whitespace-pre-wrap font-sans">
-              {finding.ai_explanation}
+            <div className="mt-2 p-4 rounded-xl bg-black/60 border border-violet-500/20 overflow-x-auto">
+              <MarkdownRenderer
+                content={finding.ai_explanation}
+                compact
+                className="text-xs text-violet-100 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
+              />
             </div>
           )}
         </div>

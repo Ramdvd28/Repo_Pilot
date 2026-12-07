@@ -6,12 +6,97 @@ import ReactMarkdown, { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
-import rehypeRaw from "rehype-raw";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { MermaidDiagram } from "./MermaidDiagram";
-import type { ChunkSource } from "@/types/repo";
-import { linkifyInlineCitations } from "@/lib/citations";
+import type { ChunkSource } from "../types/repo";
+import { linkifyInlineCitations } from "../lib/citations";
+
+const SAFE_EXTERNAL_LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+const SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  tagNames: [...(defaultSchema.tagNames || []), "input"],
+  attributes: {
+    ...(defaultSchema.attributes || {}),
+    code: [
+      ...(defaultSchema.attributes?.code || []),
+      ["className", /^language-[\w.+-]+$/, "math-inline", "math-display"],
+    ],
+    span: [
+      ...(defaultSchema.attributes?.span || []),
+      ["className", "math-inline"],
+    ],
+    div: [
+      ...(defaultSchema.attributes?.div || []),
+      ["className", "math-display"],
+    ],
+    input: [
+      ["type", "checkbox"],
+      ["checked", true],
+      ["disabled", true],
+    ],
+  },
+  protocols: {
+    ...(defaultSchema.protocols || {}),
+    href: ["http", "https", "mailto"],
+    src: ["https"],
+  },
+};
+
+export function sanitizeHref(rawHref?: string | null): string | null {
+  if (!rawHref) return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed) return null;
+
+  // Reject protocol-relative URLs like //evil.com and control characters
+  if (trimmed.startsWith("//") || /[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return null;
+  }
+
+  // Allow safe internal repo citations and same-page fragment anchors
+  if (trimmed.startsWith("/repo/") || trimmed.startsWith("#")) {
+    return trimmed;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (SAFE_EXTERNAL_LINK_PROTOCOLS.has(parsed.protocol)) {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+export function sanitizeImageSrc(rawSrc?: string | null): string | null {
+  if (!rawSrc) return null;
+  const trimmed = rawSrc.trim();
+  if (!trimmed || trimmed.startsWith("//") || /[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+function safeUrlTransform(url: string, key: string): string {
+  if (key === "src") {
+    return sanitizeImageSrc(url) ?? "";
+  }
+  return sanitizeHref(url) ?? "";
+}
 
 interface MarkdownRendererProps {
   content: string;
@@ -109,10 +194,22 @@ function buildComponents(compact: boolean): Components {
 
     /* ---- Links & Images ---- */
     a: ({ href, children }) => {
-      if (href && href.startsWith("/repo/")) {
+      const safeHref = sanitizeHref(href);
+      if (!safeHref) {
+        return (
+          <span
+            className="text-gray-400 underline decoration-dotted cursor-not-allowed"
+            title="Blocked unsafe link"
+          >
+            {children}
+          </span>
+        );
+      }
+
+      if (safeHref.startsWith("/repo/")) {
         return (
           <Link
-            href={href}
+            href={safeHref}
             className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 decoration-cyan-500/50 hover:decoration-cyan-300 transition-colors"
             title="Open cited file in File Explorer"
           >
@@ -123,7 +220,7 @@ function buildComponents(compact: boolean): Components {
 
       return (
         <a
-          href={href}
+          href={safeHref}
           target="_blank"
           rel="noopener noreferrer"
           className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 decoration-cyan-500/40 transition-colors"
@@ -132,17 +229,24 @@ function buildComponents(compact: boolean): Components {
         </a>
       );
     },
-    img: ({ src, alt }) => (
-      <span className="block my-4">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          src={src}
-          alt={alt || ""}
-          loading="lazy"
-          className="rounded-xl border border-border max-w-full h-auto"
-        />
-      </span>
-    ),
+    img: ({ src, alt }) => {
+      const safeSrc = sanitizeImageSrc(src);
+      if (!safeSrc) {
+        return null;
+      }
+
+      return (
+        <span className="block my-4">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={safeSrc}
+            alt={alt || ""}
+            loading="lazy"
+            className="rounded-xl border border-border max-w-full h-auto"
+          />
+        </span>
+      );
+    },
 
     /* ---- Tables ---- */
     table: ({ children }) => (
@@ -169,8 +273,8 @@ function buildComponents(compact: boolean): Components {
     ),
 
     /* ---- Inline code ---- */
-    code: ({ className, children, ...props }) => {
-      const match = /language-(\w+)/.exec(className || "");
+    code: ({ className, children }) => {
+      const match = /language-([\w.+-]+)/.exec(className || "");
       const lang = match ? match[1] : "";
       const codeStr = String(children).replace(/\n$/, "");
 
@@ -234,7 +338,8 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     <div className={`markdown-body ${className}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex, rehypeRaw]}
+        rehypePlugins={[[rehypeSanitize, SANITIZE_SCHEMA], rehypeKatex]}
+        urlTransform={safeUrlTransform}
         components={components}
       >
         {processedContent}
