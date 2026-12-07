@@ -65,4 +65,4 @@ async def generate_architecture_graph(
     Triggers re-analysis of the repository structure to generate updated architecture graph data.
     """
     service = ArchitectureService(db)
-    return await service.get_architecture_graph(repo_id)
+    return await service.get_architecture_graph(repo_id, force_refresh=True)

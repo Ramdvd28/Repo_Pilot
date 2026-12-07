@@ -66,6 +66,7 @@ export default function ArchitectureVisualizationPage() {
     try {
       const freshGraph = await api.generateArchitectureGraph(repoId);
       setGraph(freshGraph);
+      setActiveCategory("all");
       if (freshGraph.nodes.length > 0) {
         setSelectedNode(freshGraph.nodes[0]);
       }
@@ -86,6 +87,35 @@ export default function ArchitectureVisualizationPage() {
     external: Github,
     module: Folder,
   };
+
+  const categoryDefinitions = [
+    { id: "core", label: "Core App" },
+    { id: "frontend", label: "Frontend / UI" },
+    { id: "backend", label: "Backend / Server" },
+    { id: "database", label: "Data Store" },
+    { id: "ai", label: "AI / ML" },
+    { id: "external", label: "External Services" },
+    { id: "module", label: "Modules" },
+  ];
+
+  const categoryCounts = (graph?.nodes || []).reduce<Record<string, number>>(
+    (acc, node) => {
+      const cat = node.data.category;
+      acc[cat] = (acc[cat] || 0) + 1;
+      return acc;
+    },
+    {}
+  );
+
+  const visibleCategoryTabs = [
+    { id: "all", label: `All Components (${graph?.nodes.length || 0})` },
+    ...categoryDefinitions
+      .filter((def) => (categoryCounts[def.id] || 0) > 0)
+      .map((def) => ({
+        id: def.id,
+        label: `${def.label} (${categoryCounts[def.id]})`,
+      })),
+  ];
 
   const filteredNodes = graph?.nodes.filter((node) => {
     if (activeCategory === "all") return true;
@@ -122,7 +152,7 @@ export default function ArchitectureVisualizationPage() {
               <span>{repo?.owner} / {repo?.name} — System Architecture Map</span>
             </h1>
             <p className="text-xs text-gray-400">
-              Extracted component topology, module boundaries, database relations, and API endpoints
+              Repository-specific component topology, detected dependencies, modules, and verified architectural relations
             </p>
           </div>
         </div>
@@ -150,15 +180,7 @@ export default function ArchitectureVisualizationPage() {
 
       {/* Category Filter Bar */}
       <div className="flex items-center gap-2 border-b border-border pb-3 overflow-x-auto">
-        {[
-          { id: "all", label: `All Components (${graph?.nodes.length || 0})` },
-          { id: "core", label: "Core App" },
-          { id: "frontend", label: "Frontend Layer" },
-          { id: "backend", label: "Backend Microservice" },
-          { id: "database", label: "Database Store" },
-          { id: "ai", label: "AI Abstraction" },
-          { id: "external", label: "External Integrations" },
-        ].map((tab) => (
+        {visibleCategoryTabs.map((tab) => (
           <button
             key={tab.id}
             onClick={() => setActiveCategory(tab.id)}
