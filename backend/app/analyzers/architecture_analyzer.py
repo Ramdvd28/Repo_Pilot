@@ -155,6 +155,34 @@ def _extract_imports(content: str, ext: str) -> Tuple[Set[str], Set[str]]:
     return modules, rel_targets
 
 
+def _dedupe_preserve_order(items: List[str], limit: int = 8) -> List[str]:
+    seen: Set[str] = set()
+    result: List[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+            if len(result) >= limit:
+                break
+    return result
+
+
+def _record_tech_evidence(
+    tech_map: Dict[str, Set[str]], tech_name: str, file_path: str
+) -> None:
+    if file_path:
+        tech_map.setdefault(tech_name, set()).add(file_path)
+
+
+def _collect_evidence_files(
+    tech_map: Dict[str, Set[str]], extra_paths: Optional[List[str]] = None, limit: int = 8
+) -> List[str]:
+    collected: List[str] = list(extra_paths or [])
+    for tech in sorted(tech_map.keys()):
+        collected.extend(sorted(tech_map[tech]))
+    return _dedupe_preserve_order(collected, limit=limit)
+
+
 class ArchitectureAnalyzer:
     """
     Deterministic, evidence-driven architecture extractor.
@@ -317,19 +345,21 @@ class ArchitectureAnalyzer:
         self, files: List[Dict[str, Any]], repo_name: str
     ) -> Dict[str, Any]:
         found_languages: Set[str] = set()
-        declared_deps: Set[str] = set()
+        declared_dep_files: Dict[str, Set[str]] = {}
         imported_pkgs: Set[str] = set()
         entrypoints: List[str] = []
         manifest_evidence: List[str] = []
+        root_files: List[str] = []
         pkg_meta: Dict[str, Any] = {}
 
-        frontend_techs: Dict[str, str] = {}
-        backend_techs: Dict[str, str] = {}
-        db_techs: Dict[str, str] = {}
-        ai_techs: Dict[str, str] = {}
-        external_techs: Dict[str, str] = {}
+        frontend_techs: Dict[str, Set[str]] = {}
+        backend_techs: Dict[str, Set[str]] = {}
+        db_techs: Dict[str, Set[str]] = {}
+        ai_techs: Dict[str, Set[str]] = {}
+        external_techs: Dict[str, Set[str]] = {}
 
         module_files: Dict[str, List[str]] = {}
+        module_languages: Dict[str, Set[str]] = {}
         module_rel_imports: Dict[str, Set[str]] = {}
         tsx_jsx_files: List[str] = []
         template_files: List[str] = []
@@ -352,17 +382,23 @@ class ArchitectureAnalyzer:
             parts = [p for p in rel_path.split("/") if p]
             top_dir = parts[0] if len(parts) > 1 else None
 
+            if len(parts) == 1:
+                root_files.append(rel_path)
+
             if basename in self.ENTRYPOINT_NAMES or rel_path == pkg_meta.get("main"):
                 entrypoints.append(rel_path)
 
             if top_dir and top_dir not in IGNORED_TOP_DIRS:
                 module_files.setdefault(top_dir, []).append(rel_path)
+                if lang:
+                    module_languages.setdefault(top_dir, set()).add(lang)
 
             # Parse manifests
             if basename == "package.json":
                 manifest_evidence.append(rel_path)
                 deps, meta = _parse_package_json(content)
-                declared_deps.update(deps)
+                for dep in deps:
+                    declared_dep_files.setdefault(dep, set()).add(rel_path)
                 pkg_meta.update(meta)
                 if meta.get("main") and meta["main"] not in entrypoints:
                     entrypoints.append(meta["main"])
@@ -373,13 +409,15 @@ class ArchitectureAnalyzer:
                 for line in content.splitlines():
                     pkg = _strip_version_spec(line)
                     if pkg:
-                        declared_deps.add(pkg)
+                        declared_dep_files.setdefault(pkg, set()).add(rel_path)
             elif basename in ("pyproject.toml", "pipfile", "cargo.toml"):
                 manifest_evidence.append(rel_path)
-                declared_deps.update(_parse_pyproject_or_toml_deps(content))
+                for dep in _parse_pyproject_or_toml_deps(content):
+                    declared_dep_files.setdefault(dep, set()).add(rel_path)
             elif basename == "go.mod":
                 manifest_evidence.append(rel_path)
-                declared_deps.update(_parse_go_mod(content))
+                for dep in _parse_go_mod(content):
+                    declared_dep_files.setdefault(dep, set()).add(rel_path)
             elif "compose" in basename and ext in (".yml", ".yaml"):
                 manifest_evidence.append(rel_path)
                 for svc_match in re.finditer(
@@ -388,13 +426,13 @@ class ArchitectureAnalyzer:
                     svc = svc_match.group(1).lower()
                     docker_services.append(svc)
                     if "mongo" in svc:
-                        db_techs.setdefault("MongoDB (Docker Compose)", rel_path)
+                        _record_tech_evidence(db_techs, "MongoDB (Docker Compose)", rel_path)
                     elif "postgres" in svc:
-                        db_techs.setdefault("PostgreSQL (Docker Compose)", rel_path)
+                        _record_tech_evidence(db_techs, "PostgreSQL (Docker Compose)", rel_path)
                     elif "mysql" in svc:
-                        db_techs.setdefault("MySQL (Docker Compose)", rel_path)
+                        _record_tech_evidence(db_techs, "MySQL (Docker Compose)", rel_path)
                     elif "redis" in svc:
-                        db_techs.setdefault("Redis (Docker Compose)", rel_path)
+                        _record_tech_evidence(db_techs, "Redis (Docker Compose)", rel_path)
 
             # Collect UI / route / DB file signals
             if ext in (".tsx", ".jsx", ".vue", ".svelte"):
@@ -416,44 +454,45 @@ class ArchitectureAnalyzer:
                 # Direct framework & client hints inside source
                 for pkg in pkgs:
                     if pkg in self.FRONTEND_PACKAGES:
-                        frontend_techs.setdefault(self.FRONTEND_PACKAGES[pkg], rel_path)
+                        _record_tech_evidence(frontend_techs, self.FRONTEND_PACKAGES[pkg], rel_path)
                     if pkg in self.BACKEND_PACKAGES:
-                        backend_techs.setdefault(self.BACKEND_PACKAGES[pkg], rel_path)
+                        _record_tech_evidence(backend_techs, self.BACKEND_PACKAGES[pkg], rel_path)
                     if pkg in self.DATABASE_PACKAGES:
-                        db_techs.setdefault(self.DATABASE_PACKAGES[pkg], rel_path)
+                        _record_tech_evidence(db_techs, self.DATABASE_PACKAGES[pkg], rel_path)
                     if pkg in self.AI_PACKAGES:
-                        ai_techs.setdefault(self.AI_PACKAGES[pkg], rel_path)
+                        _record_tech_evidence(ai_techs, self.AI_PACKAGES[pkg], rel_path)
                     if pkg in self.EXTERNAL_PACKAGES:
-                        external_techs.setdefault(self.EXTERNAL_PACKAGES[pkg], rel_path)
+                        _record_tech_evidence(external_techs, self.EXTERNAL_PACKAGES[pkg], rel_path)
 
                 if re.search(r"https://api\.github\.com", content, re.IGNORECASE):
-                    external_techs.setdefault("GitHub REST API", rel_path)
+                    _record_tech_evidence(external_techs, "GitHub REST API", rel_path)
                 if re.search(r"http\.createServer\s*\(|createServer\s*\(", content):
-                    backend_techs.setdefault("Node.js HTTP Server", rel_path)
+                    _record_tech_evidence(backend_techs, "Node.js HTTP Server", rel_path)
 
         # Match declared manifest dependencies as evidence
-        for dep in declared_deps:
-            if dep in self.FRONTEND_PACKAGES:
-                frontend_techs.setdefault(self.FRONTEND_PACKAGES[dep], "manifest")
-            if dep in self.BACKEND_PACKAGES:
-                backend_techs.setdefault(self.BACKEND_PACKAGES[dep], "manifest")
-            if dep in self.DATABASE_PACKAGES:
-                db_techs.setdefault(self.DATABASE_PACKAGES[dep], "manifest")
-            if dep in self.AI_PACKAGES:
-                ai_techs.setdefault(self.AI_PACKAGES[dep], "manifest")
-            if dep in self.EXTERNAL_PACKAGES:
-                external_techs.setdefault(self.EXTERNAL_PACKAGES[dep], "manifest")
+        for dep, dep_paths in declared_dep_files.items():
+            for dep_path in sorted(dep_paths):
+                if dep in self.FRONTEND_PACKAGES:
+                    _record_tech_evidence(frontend_techs, self.FRONTEND_PACKAGES[dep], dep_path)
+                if dep in self.BACKEND_PACKAGES:
+                    _record_tech_evidence(backend_techs, self.BACKEND_PACKAGES[dep], dep_path)
+                if dep in self.DATABASE_PACKAGES:
+                    _record_tech_evidence(db_techs, self.DATABASE_PACKAGES[dep], dep_path)
+                if dep in self.AI_PACKAGES:
+                    _record_tech_evidence(ai_techs, self.AI_PACKAGES[dep], dep_path)
+                if dep in self.EXTERNAL_PACKAGES:
+                    _record_tech_evidence(external_techs, self.EXTERNAL_PACKAGES[dep], dep_path)
 
         if not frontend_techs and tsx_jsx_files:
-            frontend_techs["JSX / Component UI"] = tsx_jsx_files[0]
+            _record_tech_evidence(frontend_techs, "JSX / Component UI", tsx_jsx_files[0])
         elif not frontend_techs and template_files:
-            frontend_techs["HTML / Template Views"] = template_files[0]
+            _record_tech_evidence(frontend_techs, "HTML / Template Views", template_files[0])
 
-        if not backend_techs and route_files and (declared_deps or entrypoints):
-            backend_techs["Server Routes / Controllers"] = route_files[0]
+        if not backend_techs and route_files and (declared_dep_files or entrypoints):
+            _record_tech_evidence(backend_techs, "Server Routes / Controllers", route_files[0])
 
         if not db_techs and sql_files:
-            db_techs["SQL Schema"] = sql_files[0]
+            _record_tech_evidence(db_techs, "SQL Schema", sql_files[0])
 
         nodes: List[Dict[str, Any]] = []
         edges: List[Dict[str, Any]] = []
@@ -467,6 +506,14 @@ class ArchitectureAnalyzer:
             else ""
         )
         entry_note = f" Entrypoint: {entrypoints[0]}." if entrypoints else ""
+        core_technologies = _dedupe_preserve_order(
+            sorted(found_languages) + runtime_summary_parts,
+            limit=8,
+        )
+        core_files = _dedupe_preserve_order(
+            entrypoints + manifest_evidence + root_files,
+            limit=8,
+        )
         nodes.append({
             "id": "node-entry",
             "type": "customNode",
@@ -475,13 +522,16 @@ class ArchitectureAnalyzer:
                 "category": "core",
                 "description": f"Repository architecture extracted from {len(files)} file(s) ({lang_summary}).{runtime_note}{entry_note}",
                 "icon": "Layers",
+                "technologies": core_technologies,
+                "files": core_files,
             },
             "position": {"x": 350, "y": 50},
         })
 
         # 2. Frontend / UI Node (only when evidenced)
         if frontend_techs:
-            tech_list = ", ".join(sorted(frontend_techs.keys())[:4])
+            tech_sorted = sorted(frontend_techs.keys())
+            tech_list = ", ".join(tech_sorted[:4])
             ui_source_note = (
                 f" Templates/UI files: {', '.join(template_files[:2] or tsx_jsx_files[:2])}."
                 if (template_files or tsx_jsx_files)
@@ -495,6 +545,11 @@ class ArchitectureAnalyzer:
                     "category": "frontend",
                     "description": f"Evidenced UI layer powered by {tech_list}.{ui_source_note}",
                     "icon": "Layout",
+                    "technologies": tech_sorted,
+                    "files": _collect_evidence_files(
+                        frontend_techs,
+                        extra_paths=(tsx_jsx_files[:4] + template_files[:4]),
+                    ),
                 },
                 "position": {"x": 100, "y": 210},
             })
@@ -507,7 +562,8 @@ class ArchitectureAnalyzer:
 
         # 3. Backend / Server Node (only when evidenced)
         if backend_techs:
-            tech_list = ", ".join(sorted(backend_techs.keys())[:4])
+            tech_sorted = sorted(backend_techs.keys())
+            tech_list = ", ".join(tech_sorted[:4])
             route_note = f" Routes/handlers in {route_files[0]}." if route_files else ""
             nodes.append({
                 "id": "node-backend",
@@ -517,6 +573,11 @@ class ArchitectureAnalyzer:
                     "category": "backend",
                     "description": f"Evidenced server/API layer built with {tech_list}.{route_note}",
                     "icon": "Server",
+                    "technologies": tech_sorted,
+                    "files": _collect_evidence_files(
+                        backend_techs,
+                        extra_paths=(entrypoints[:2] + route_files[:4]),
+                    ),
                 },
                 "position": {"x": 600, "y": 210},
             })
@@ -539,7 +600,8 @@ class ArchitectureAnalyzer:
 
         # 4. Database / Data Store Node (only when evidenced)
         if db_techs:
-            db_list = ", ".join(sorted(db_techs.keys())[:4])
+            db_sorted = sorted(db_techs.keys())
+            db_list = ", ".join(db_sorted[:4])
             nodes.append({
                 "id": "node-db",
                 "type": "customNode",
@@ -548,6 +610,8 @@ class ArchitectureAnalyzer:
                     "category": "database",
                     "description": f"Evidenced persistence layer using {db_list}.",
                     "icon": "Database",
+                    "technologies": db_sorted,
+                    "files": _collect_evidence_files(db_techs, extra_paths=sql_files[:4]),
                 },
                 "position": {"x": 600, "y": 380},
             })
@@ -560,7 +624,8 @@ class ArchitectureAnalyzer:
 
         # 5. AI / ML Integration Node (only when evidenced)
         if ai_techs:
-            ai_list = ", ".join(sorted(ai_techs.keys())[:4])
+            ai_sorted = sorted(ai_techs.keys())
+            ai_list = ", ".join(ai_sorted[:4])
             nodes.append({
                 "id": "node-ai",
                 "type": "customNode",
@@ -569,6 +634,8 @@ class ArchitectureAnalyzer:
                     "category": "ai",
                     "description": f"Evidenced AI/LLM dependencies: {ai_list}.",
                     "icon": "Sparkles",
+                    "technologies": ai_sorted,
+                    "files": _collect_evidence_files(ai_techs),
                 },
                 "position": {"x": 350, "y": 380},
             })
@@ -581,7 +648,8 @@ class ArchitectureAnalyzer:
 
         # 6. External Integration Node (only when evidenced)
         if external_techs:
-            ext_list = ", ".join(sorted(external_techs.keys())[:4])
+            ext_sorted = sorted(external_techs.keys())
+            ext_list = ", ".join(ext_sorted[:4])
             nodes.append({
                 "id": "node-external",
                 "type": "customNode",
@@ -590,6 +658,8 @@ class ArchitectureAnalyzer:
                     "category": "external",
                     "description": f"Evidenced outbound clients/SDKs: {ext_list}.",
                     "icon": "Github" if any("GitHub" in t for t in external_techs) else "Layers",
+                    "technologies": ext_sorted,
+                    "files": _collect_evidence_files(external_techs),
                 },
                 "position": {"x": 850, "y": 210},
             })
@@ -625,6 +695,8 @@ class ArchitectureAnalyzer:
                     "category": "module",
                     "description": f"{len(paths)} file(s) under '{mod}/' (e.g. {sample_files}).",
                     "icon": "Folder",
+                    "technologies": sorted(module_languages.get(mod, set())),
+                    "files": _dedupe_preserve_order(paths, limit=8),
                 },
                 "position": {"x": x_start + (idx * 210), "y": y_offset},
             })

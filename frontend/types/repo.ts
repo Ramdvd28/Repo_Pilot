@@ -204,6 +204,8 @@ export interface ArchNodeData {
   category: "core" | "frontend" | "backend" | "database" | "ai" | "external" | "module";
   description: string;
   icon?: string;
+  technologies?: string[];
+  files?: string[];
 }
 
 export interface ArchNode {

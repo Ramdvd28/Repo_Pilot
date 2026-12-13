@@ -1,5 +1,5 @@
 from typing import List, Dict, Any, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,8 @@ class NodeDataSchema(BaseModel):
     category: str
     description: str
     icon: Optional[str] = "Layers"
+    technologies: List[str] = Field(default_factory=list)
+    files: List[str] = Field(default_factory=list)
 
 
 class NodePositionSchema(BaseModel):

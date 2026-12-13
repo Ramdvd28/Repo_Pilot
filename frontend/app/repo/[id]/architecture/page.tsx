@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
@@ -8,6 +8,8 @@ import {
   Loader2,
   RefreshCw,
   ArrowLeft,
+  ArrowDownLeft,
+  ArrowUpRight,
   Layers,
   Server,
   Database,
@@ -16,15 +18,26 @@ import {
   Folder,
   Layout,
   Info,
-  ChevronRight
+  ChevronRight,
+  FileCode,
+  ExternalLink,
+  CheckCircle2,
 } from "lucide-react";
 import { api, ApiError } from "@/services/api";
 import { Repository, ArchitectureGraphResponse, ArchNode } from "@/types/repo";
 import { RepoNotFound } from "@/components/RepoNotFound";
+import {
+  filterArchitectureNodes,
+  getNodeConnections,
+  getSafeArchitectureFileUrl,
+  resolveCategoryForNodeSelection,
+  syncSelectionWithCategory,
+} from "@/lib/architecture";
 
 export default function ArchitectureVisualizationPage() {
   const params = useParams();
   const repoId = params.id as string;
+  const inspectorRef = useRef<HTMLDivElement | null>(null);
 
   const [repo, setRepo] = useState<Repository | null>(null);
   const [graph, setGraph] = useState<ArchitectureGraphResponse | null>(null);
@@ -42,9 +55,9 @@ export default function ArchitectureVisualizationPage() {
 
       const graphData = await api.getArchitectureGraph(repoId);
       setGraph(graphData);
-      if (graphData.nodes.length > 0) {
-        setSelectedNode(graphData.nodes[0]);
-      }
+      setSelectedNode(
+        syncSelectionWithCategory(graphData.nodes, "all", null)
+      );
       setLoading(false);
     } catch (err) {
       setLoading(false);
@@ -67,14 +80,43 @@ export default function ArchitectureVisualizationPage() {
       const freshGraph = await api.generateArchitectureGraph(repoId);
       setGraph(freshGraph);
       setActiveCategory("all");
-      if (freshGraph.nodes.length > 0) {
-        setSelectedNode(freshGraph.nodes[0]);
-      }
+      setSelectedNode(
+        syncSelectionWithCategory(freshGraph.nodes, "all", null)
+      );
     } catch (err) {
       if (err instanceof ApiError) setError(err.message);
       else setError("Failed to re-analyze repository architecture.");
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const handleCategoryChange = (categoryId: string) => {
+    setActiveCategory(categoryId);
+    setSelectedNode((prev) =>
+      syncSelectionWithCategory(graph?.nodes || [], categoryId, prev)
+    );
+  };
+
+  const handleInspectNode = (node: ArchNode, scrollIntoView: boolean = false) => {
+    setSelectedNode(node);
+    setActiveCategory((prev) => resolveCategoryForNodeSelection(node, prev));
+
+    if (scrollIntoView && inspectorRef.current) {
+      const isDesktop =
+        typeof window !== "undefined" &&
+        window.matchMedia("(min-width: 1024px)").matches;
+      if (!isDesktop) {
+        inspectorRef.current.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
+        });
+      } else {
+        inspectorRef.current.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      }
     }
   };
 
@@ -117,10 +159,12 @@ export default function ArchitectureVisualizationPage() {
       })),
   ];
 
-  const filteredNodes = graph?.nodes.filter((node) => {
-    if (activeCategory === "all") return true;
-    return node.data.category === activeCategory;
-  }) || [];
+  const filteredNodes = filterArchitectureNodes(graph?.nodes || [], activeCategory);
+  const selectedConnections = selectedNode
+    ? getNodeConnections(selectedNode.id, graph?.nodes || [], graph?.edges || [])
+    : { incoming: [], outgoing: [] };
+  const selectedTechnologies = selectedNode?.data.technologies || [];
+  const selectedFiles = selectedNode?.data.files || [];
 
   if (loading) {
     return (
@@ -182,8 +226,9 @@ export default function ArchitectureVisualizationPage() {
       <div className="flex items-center gap-2 border-b border-border pb-3 overflow-x-auto">
         {visibleCategoryTabs.map((tab) => (
           <button
+            type="button"
             key={tab.id}
-            onClick={() => setActiveCategory(tab.id)}
+            onClick={() => handleCategoryChange(tab.id)}
             className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
               activeCategory === tab.id
                 ? "bg-cyan-600 text-white shadow-lg shadow-cyan-600/20"
@@ -213,22 +258,22 @@ export default function ArchitectureVisualizationPage() {
               return (
                 <div
                   key={node.id}
-                  onClick={() => setSelectedNode(node)}
+                  onClick={() => handleInspectNode(node, false)}
                   className={`p-5 rounded-2xl border transition-all cursor-pointer space-y-3 relative group ${
                     isSelected
                       ? "bg-cyan-950/40 border-cyan-400 shadow-xl shadow-cyan-500/10 ring-1 ring-cyan-400"
                       : "bg-surface/80 border-border hover:border-cyan-500/50 hover:bg-surface"
                   }`}
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
-                      <div className={`p-2 rounded-xl border ${isSelected ? "bg-cyan-500/20 text-cyan-300 border-cyan-400/50" : "bg-gray-800 text-cyan-400 border-border"}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className={`p-2 rounded-xl border shrink-0 ${isSelected ? "bg-cyan-500/20 text-cyan-300 border-cyan-400/50" : "bg-gray-800 text-cyan-400 border-border"}`}>
                         <IconComp className="w-4 h-4" />
                       </div>
-                      <span className="text-xs font-bold text-white tracking-wide">{node.data.label}</span>
+                      <span className="text-xs font-bold text-white tracking-wide truncate">{node.data.label}</span>
                     </div>
 
-                    <span className="text-[10px] px-2 py-0.5 rounded-full font-mono uppercase bg-gray-800 text-gray-300 border border-border">
+                    <span className="text-[10px] px-2 py-0.5 rounded-full font-mono uppercase bg-gray-800 text-gray-300 border border-border shrink-0">
                       {node.data.category}
                     </span>
                   </div>
@@ -237,9 +282,32 @@ export default function ArchitectureVisualizationPage() {
                     {node.data.description}
                   </p>
 
-                  <div className="flex items-center justify-between text-[11px] text-cyan-400 pt-1 font-semibold">
-                    <span>Inspect Details</span>
-                    <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform" />
+                  <div className="pt-1 flex items-center justify-between">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleInspectNode(node, true);
+                      }}
+                      aria-pressed={isSelected}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-all ${
+                        isSelected
+                          ? "bg-cyan-500/20 text-cyan-200 border border-cyan-400/40"
+                          : "text-cyan-400 hover:text-cyan-200 hover:bg-cyan-500/10 border border-transparent hover:border-cyan-500/30"
+                      }`}
+                    >
+                      {isSelected ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-cyan-300" />
+                          <span>Inspecting</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>Inspect Details</span>
+                          <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+                        </>
+                      )}
+                    </button>
                   </div>
                 </div>
               );
@@ -267,14 +335,24 @@ export default function ArchitectureVisualizationPage() {
         </div>
 
         {/* Node Inspector Side Panel */}
-        <div className="bg-surface/90 border border-border rounded-2xl p-6 space-y-5 shadow-xl">
-          <h3 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2 border-b border-border pb-3">
-            <Info className="w-4 h-4 text-cyan-400" />
-            <span>Component Inspector</span>
-          </h3>
+        <div
+          ref={inspectorRef}
+          className="bg-surface/90 border border-border rounded-2xl p-6 space-y-5 shadow-xl lg:sticky lg:top-6 self-start"
+        >
+          <div className="flex items-center justify-between border-b border-border pb-3">
+            <h3 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
+              <Info className="w-4 h-4 text-cyan-400" />
+              <span>Component Inspector</span>
+            </h3>
+            {selectedNode && (
+              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                Inspecting
+              </span>
+            )}
+          </div>
 
           {selectedNode ? (
-            <div className="space-y-4">
+            <div className="space-y-5">
               <div className="p-4 rounded-xl bg-cyan-500/10 border border-cyan-500/30 space-y-2">
                 <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded bg-cyan-900 text-cyan-200 border border-cyan-400/30">
                   {selectedNode.data.category}
@@ -287,16 +365,133 @@ export default function ArchitectureVisualizationPage() {
 
               <div className="space-y-2 text-xs">
                 <div className="flex justify-between py-2 border-b border-border/50 text-gray-400">
-                  <span>Node Identifier</span>
+                  <span>Component ID</span>
                   <span className="font-mono text-gray-200">{selectedNode.id}</span>
                 </div>
                 <div className="flex justify-between py-2 border-b border-border/50 text-gray-400">
-                  <span>Category Type</span>
+                  <span>Category</span>
                   <span className="font-semibold text-cyan-300 uppercase">{selectedNode.data.category}</span>
                 </div>
-                <div className="flex justify-between py-2 text-gray-400">
-                  <span>Canvas Position</span>
-                  <span className="font-mono text-gray-200">X: {selectedNode.position.x}, Y: {selectedNode.position.y}</span>
+              </div>
+
+              {/* Detected Technologies */}
+              {selectedTechnologies.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+                    Detected Technologies
+                  </h4>
+                  <div className="flex flex-wrap gap-1.5">
+                    {selectedTechnologies.map((tech) => (
+                      <span
+                        key={tech}
+                        className="text-[11px] px-2.5 py-1 rounded-lg bg-gray-900/90 text-cyan-200 border border-border font-mono"
+                      >
+                        {tech}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Evidenced Source Files */}
+              {selectedFiles.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+                    Evidenced Source Files ({selectedFiles.length})
+                  </h4>
+                  <div className="space-y-1.5">
+                    {selectedFiles.map((filePath) => {
+                      const safeUrl = getSafeArchitectureFileUrl(repoId, filePath);
+                      if (!safeUrl) {
+                        return (
+                          <div
+                            key={filePath}
+                            className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-900/60 border border-border/60 text-xs font-mono text-gray-400"
+                          >
+                            <FileCode className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                            <span className="truncate">{filePath}</span>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <Link
+                          key={filePath}
+                          href={safeUrl}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-gray-900/80 hover:bg-gray-800 border border-border/70 hover:border-cyan-500/40 text-xs font-mono text-cyan-300 hover:text-cyan-200 transition-colors group"
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <FileCode className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                            <span className="truncate">{filePath}</span>
+                          </span>
+                          <ExternalLink className="w-3 h-3 text-gray-500 group-hover:text-cyan-300 shrink-0" />
+                        </Link>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Architectural Connections (Incoming & Outgoing) */}
+              <div className="space-y-3 pt-1 border-t border-border/50">
+                <h4 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+                  Architectural Connections
+                </h4>
+
+                <div className="space-y-2">
+                  <div className="text-[11px] text-gray-400 flex items-center gap-1.5">
+                    <ArrowDownLeft className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Incoming ({selectedConnections.incoming.length})</span>
+                  </div>
+                  {selectedConnections.incoming.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {selectedConnections.incoming.map((conn) => (
+                        <button
+                          type="button"
+                          key={conn.edgeId}
+                          onClick={() => handleInspectNode(conn.node, true)}
+                          className="w-full text-left px-3 py-2 rounded-lg bg-gray-900/80 hover:bg-gray-800 border border-border/70 hover:border-cyan-500/40 flex items-center justify-between gap-2 text-xs transition-colors"
+                        >
+                          <span className="font-medium text-cyan-200 truncate">
+                            {conn.node.data.label}
+                          </span>
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-gray-800 text-gray-400 shrink-0">
+                            {conn.label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-gray-500 italic">No incoming relations.</p>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-[11px] text-gray-400 flex items-center gap-1.5">
+                    <ArrowUpRight className="w-3.5 h-3.5 text-violet-400" />
+                    <span>Outgoing ({selectedConnections.outgoing.length})</span>
+                  </div>
+                  {selectedConnections.outgoing.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {selectedConnections.outgoing.map((conn) => (
+                        <button
+                          type="button"
+                          key={conn.edgeId}
+                          onClick={() => handleInspectNode(conn.node, true)}
+                          className="w-full text-left px-3 py-2 rounded-lg bg-gray-900/80 hover:bg-gray-800 border border-border/70 hover:border-violet-500/40 flex items-center justify-between gap-2 text-xs transition-colors"
+                        >
+                          <span className="font-medium text-violet-200 truncate">
+                            {conn.node.data.label}
+                          </span>
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-gray-800 text-gray-400 shrink-0">
+                            {conn.label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-gray-500 italic">No outgoing relations.</p>
+                  )}
                 </div>
               </div>
             </div>

@@ -3,7 +3,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.analyzers.architecture_analyzer import ArchitectureAnalyzer
-from app.models.schema_models import RepositoryFile, CodeChunk
+from app.models.schema_models import Analysis, RepositoryFile, CodeChunk
 
 
 def test_architecture_analyzer_extracts_graph(tmp_path):
@@ -119,6 +119,22 @@ def test_nodegoat_architecture_excludes_repopilot_defaults(tmp_path):
     assert "Swig Templates" in labels
     assert "MongoDB" in labels
     assert any(e["id"] == "edge-mod-app-config" for e in res["edges"])
+
+    # Verify evidence-backed technologies & real file paths with no fabricated values
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+    backend_data = node_by_id["node-backend"]["data"]
+    assert "Express.js" in backend_data["technologies"]
+    assert "package.json" in backend_data["files"]
+    assert "app/routes/index.js" in backend_data["files"]
+    assert "manifest" not in backend_data["files"]
+
+    db_data = node_by_id["node-db"]["data"]
+    assert any("MongoDB" in t for t in db_data["technologies"])
+    assert "app/data/user-dao.js" in db_data["files"]
+    assert "manifest" not in db_data["files"]
+
+    mod_app_data = node_by_id["node-mod-app"]["data"]
+    assert all(f.startswith("app/") for f in mod_app_data["files"])
 
 
 def test_minimal_repository_omits_unsupported_components(tmp_path):
@@ -348,3 +364,69 @@ async def test_cross_repository_architecture_isolation(
     assert "Flask" in text_b and "Redis" in text_b
     assert "Express.js" not in text_b and "MongoDB" not in text_b
     assert graph_a_cached == graph_a
+
+
+@pytest.mark.asyncio
+async def test_cached_legacy_graph_without_metadata_remains_compatible(
+    async_client: AsyncClient, db_session: AsyncSession, mocker
+):
+    mocker.patch(
+        "app.services.github_service.GitHubService.fetch_repository_metadata",
+        return_value={
+            "github_url": "https://github.com/sample/legacy-cached",
+            "owner": "sample",
+            "name": "legacy-cached",
+            "description": "Legacy cached graph test",
+            "stars": 1,
+            "forks": 0,
+            "open_issues": 0,
+            "default_branch": "main",
+            "primary_language": "Python",
+            "languages": {"Python": 100},
+            "topics": [],
+        },
+    )
+
+    repo_id = (
+        await async_client.post(
+            "/api/v1/repos/analyze",
+            json={"github_url": "https://github.com/sample/legacy-cached"},
+        )
+    ).json()["id"]
+
+    # Insert a version-2 cached graph missing technologies/files keys
+    db_session.add(
+        Analysis(
+            repository_id=repo_id,
+            analysis_type="architecture_graph",
+            summary="Cached legacy graph",
+            report_json={
+                "version": 2,
+                "repository_name": "legacy-cached",
+                "total_nodes": 1,
+                "total_edges": 0,
+                "nodes": [
+                    {
+                        "id": "node-entry",
+                        "type": "customNode",
+                        "data": {
+                            "label": "legacy-cached Core Application",
+                            "category": "core",
+                            "description": "Cached summary",
+                            "icon": "Layers",
+                        },
+                        "position": {"x": 350, "y": 50},
+                    }
+                ],
+                "edges": [],
+            },
+        )
+    )
+    await db_session.commit()
+
+    resp = await async_client.get(f"/api/v1/repos/{repo_id}/architecture")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total_nodes"] == 1
+    assert data["nodes"][0]["data"]["technologies"] == []
+    assert data["nodes"][0]["data"]["files"] == []

@@ -21,6 +21,7 @@ try {
     [
       tscBin,
       path.join(frontendRoot, "lib", "citations.ts"),
+      path.join(frontendRoot, "lib", "architecture.ts"),
       path.join(frontendRoot, "components", "MarkdownRenderer.tsx"),
       path.join(frontendRoot, "components", "SecurityFindingCard.tsx"),
       "--rootDir",
@@ -50,6 +51,7 @@ try {
   );
 
   const compiledCitations = path.join(tmpOutDir, "lib", "citations.js");
+  const compiledArchitecture = path.join(tmpOutDir, "lib", "architecture.js");
   const compiledMarkdownRenderer = path.join(
     tmpOutDir,
     "components",
@@ -65,6 +67,7 @@ try {
     [
       "--test",
       path.join(__dirname, "citations.test.mjs"),
+      path.join(__dirname, "architecture.test.mjs"),
       path.join(__dirname, "markdown.test.mjs"),
     ],
     {
@@ -73,6 +76,7 @@ try {
         ...process.env,
         NODE_PATH: path.join(frontendRoot, "node_modules"),
         CITATIONS_MODULE_PATH: compiledCitations,
+        ARCHITECTURE_MODULE_PATH: compiledArchitecture,
         MARKDOWN_RENDERER_MODULE_PATH: compiledMarkdownRenderer,
         SECURITY_CARD_MODULE_PATH: compiledSecurityCard,
       },
