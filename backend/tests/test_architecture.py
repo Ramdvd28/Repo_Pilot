@@ -868,3 +868,41 @@ def test_module_edge_label_uses_singular_for_one_file(tmp_path):
     edge_labels = {e["target"]: e["label"] for e in res["edges"]}
     assert edge_labels["node-mod-config"] == "1 file"
     assert edge_labels["node-mod-app"] == "2 files"
+
+
+def test_docker_compose_merges_equivalent_database_technology_and_preserves_origins(tmp_path):
+    repo_dir = tmp_path / "compose-mongo-app"
+    (repo_dir / "app").mkdir(parents=True)
+    (repo_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "compose-mongo-app",
+                "dependencies": {"express": "^4.19.0", "mongodb": "^6.0.0"},
+            }
+        )
+    )
+    (repo_dir / "docker-compose.yml").write_text(
+        "version: '3'\nservices:\n  mongodb:\n    image: mongo:6\n  redis:\n    image: redis:7\n"
+    )
+    (repo_dir / "server.js").write_text(
+        "const express = require('express');\n"
+        "const { MongoClient } = require('mongodb');\n"
+        "const app = express();\n"
+        "app.listen(3000);\n"
+    )
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "compose-mongo-app")
+    node_db = next(n for n in res["nodes"] if n["id"] == "node-db")
+    db_techs = node_db["data"]["technologies"]
+
+    assert "MongoDB" in db_techs
+    assert "MongoDB (Docker Compose)" not in db_techs
+    assert "Redis" in db_techs  # Distinct technology remains separate
+    assert "Redis (Docker Compose)" not in db_techs
+    assert db_techs.count("MongoDB") == 1
+    assert "configuration" in node_db["data"]["evidence_origins"]
+    assert "production_source" in node_db["data"]["evidence_origins"]
+    assert "production_dependency" in node_db["data"]["evidence_origins"]
+    assert "docker-compose.yml" in node_db["data"]["files"]
+    assert "server.js" in node_db["data"]["files"]

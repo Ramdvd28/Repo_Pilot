@@ -20,6 +20,8 @@ import type { ArchEdge, ArchNode } from "../types/repo";
 import {
   buildArchitectureTree,
   collectExpandableTreeIds,
+  dedupeDisplayTechnologies,
+  formatArchNodeLabel,
 } from "../lib/architecture";
 
 interface ArchitectureTreeViewProps {
@@ -161,7 +163,7 @@ export function ArchitectureTreeView({
                     const isSelected = selectedNodeId === node.id;
                     const itemOpen = isExpanded(node.id);
                     const IconComp = CATEGORY_ICONS[node.data.category] || Layers;
-                    const techs = node.data.technologies || [];
+                    const techs = dedupeDisplayTechnologies(node.data.technologies);
                     const files = node.data.files || [];
                     const hasSubdetails =
                       techs.length > 0 ||
@@ -207,8 +209,8 @@ export function ArchitectureTreeView({
                               className="flex items-center gap-2 min-w-0 flex-1 text-left"
                             >
                               <IconComp className="w-4 h-4 text-cyan-400 shrink-0" />
-                              <span className="text-xs font-semibold text-white truncate">
-                                {node.data.label}
+                              <span className="text-xs font-semibold text-white break-words">
+                                {formatArchNodeLabel(node.data.label)}
                               </span>
                             </button>
                           </div>

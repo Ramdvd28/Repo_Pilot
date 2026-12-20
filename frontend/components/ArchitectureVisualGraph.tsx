@@ -1,12 +1,11 @@
 "use client";
 
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Background,
   BaseEdge,
   Controls,
   EdgeLabelRenderer,
-  getBezierPath,
   Handle,
   MarkerType,
   MiniMap,
@@ -33,13 +32,14 @@ import {
   Maximize2,
   Server,
   Sparkles,
+  X,
 } from "lucide-react";
 import type { ArchEdge, ArchNode } from "../types/repo";
 import {
   computeDagreLayout,
-  selectClearLabelPoint,
-  type BoxRect,
+  routeArchitectureEdges,
   type LayoutDirection,
+  type NodeCardLayoutMeta,
 } from "../lib/architectureLayout";
 import { exportFlowDiagram, type ExportFormat } from "../lib/architectureExport";
 
@@ -47,9 +47,23 @@ interface ArchitectureFlowNodeData extends Record<string, unknown> {
   archNode: ArchNode;
   direction: LayoutDirection;
   isSelected: boolean;
+  layoutWidth: number;
+  layoutHeight: number;
+  layoutMeta: NodeCardLayoutMeta;
 }
 
 type ArchitectureRFNode = Node<ArchitectureFlowNodeData, "architectureNode">;
+
+interface ArchitectureEdgeData extends Record<string, unknown> {
+  routedPath: string;
+  labelX: number;
+  labelY: number;
+  labelText?: string;
+  isConnected?: boolean;
+  isDimmed?: boolean;
+}
+
+type ArchitectureRFEdge = Edge<ArchitectureEdgeData, "architectureEdge">;
 
 const CATEGORY_STYLES: Record<
   string,
@@ -63,58 +77,58 @@ const CATEGORY_STYLES: Record<
   }
 > = {
   core: {
-    border: "border-cyan-500/40",
-    selectedBorder: "border-cyan-300 ring-2 ring-cyan-400/60 shadow-lg shadow-cyan-500/20",
+    border: "border-cyan-500/50",
+    selectedBorder: "border-cyan-300 ring-2 ring-cyan-400/70 shadow-lg shadow-cyan-500/25",
     bg: "bg-slate-900/95",
     badge: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
     iconColor: "text-cyan-400",
     minimapColor: "#22d3ee",
   },
   frontend: {
-    border: "border-sky-500/40",
-    selectedBorder: "border-sky-300 ring-2 ring-sky-400/60 shadow-lg shadow-sky-500/20",
+    border: "border-sky-500/50",
+    selectedBorder: "border-sky-300 ring-2 ring-sky-400/70 shadow-lg shadow-sky-500/25",
     bg: "bg-slate-900/95",
     badge: "bg-sky-500/15 text-sky-300 border-sky-500/30",
     iconColor: "text-sky-400",
     minimapColor: "#38bdf8",
   },
   backend: {
-    border: "border-indigo-500/40",
-    selectedBorder: "border-indigo-300 ring-2 ring-indigo-400/60 shadow-lg shadow-indigo-500/20",
+    border: "border-indigo-500/50",
+    selectedBorder: "border-indigo-300 ring-2 ring-indigo-400/70 shadow-lg shadow-indigo-500/25",
     bg: "bg-slate-900/95",
     badge: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
     iconColor: "text-indigo-400",
     minimapColor: "#818cf8",
   },
   database: {
-    border: "border-emerald-500/40",
-    selectedBorder: "border-emerald-300 ring-2 ring-emerald-400/60 shadow-lg shadow-emerald-500/20",
+    border: "border-emerald-500/50",
+    selectedBorder: "border-emerald-300 ring-2 ring-emerald-400/70 shadow-lg shadow-emerald-500/25",
     bg: "bg-slate-900/95",
     badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
     iconColor: "text-emerald-400",
     minimapColor: "#34d399",
   },
   ai: {
-    border: "border-violet-500/40",
-    selectedBorder: "border-violet-300 ring-2 ring-violet-400/60 shadow-lg shadow-violet-500/20",
+    border: "border-violet-500/50",
+    selectedBorder: "border-violet-300 ring-2 ring-violet-400/70 shadow-lg shadow-violet-500/25",
     bg: "bg-slate-900/95",
     badge: "bg-violet-500/15 text-violet-300 border-violet-500/30",
     iconColor: "text-violet-400",
     minimapColor: "#a78bfa",
   },
   external: {
-    border: "border-amber-500/40",
-    selectedBorder: "border-amber-300 ring-2 ring-amber-400/60 shadow-lg shadow-amber-500/20",
+    border: "border-amber-500/50",
+    selectedBorder: "border-amber-300 ring-2 ring-amber-400/70 shadow-lg shadow-amber-500/25",
     bg: "bg-slate-900/95",
     badge: "bg-amber-500/15 text-amber-300 border-amber-500/30",
     iconColor: "text-amber-400",
     minimapColor: "#fbbf24",
   },
   module: {
-    border: "border-slate-600/70",
-    selectedBorder: "border-cyan-300 ring-2 ring-cyan-400/60 shadow-lg shadow-cyan-500/20",
+    border: "border-slate-500/70",
+    selectedBorder: "border-cyan-300 ring-2 ring-cyan-400/70 shadow-lg shadow-cyan-500/25",
     bg: "bg-gray-900/95",
-    badge: "bg-slate-700/60 text-slate-300 border-slate-600",
+    badge: "bg-slate-700/70 text-slate-200 border-slate-600",
     iconColor: "text-slate-300",
     minimapColor: "#94a3b8",
   },
@@ -133,11 +147,11 @@ const CATEGORY_ICON_MAP: Record<string, React.ComponentType<{ className?: string
 const ArchitectureFlowNode = memo(function ArchitectureFlowNode({
   data,
 }: NodeProps<ArchitectureRFNode>) {
-  const { archNode, direction, isSelected } = data;
+  const { archNode, direction, isSelected, layoutWidth, layoutHeight, layoutMeta } = data;
   const category = archNode.data.category || "module";
   const style = CATEGORY_STYLES[category] || CATEGORY_STYLES.module;
   const IconComp = CATEGORY_ICON_MAP[category] || Layers;
-  const technologies = archNode.data.technologies || [];
+  const technologies = layoutMeta.technologies;
   const fileCount = (archNode.data.files || []).length;
 
   const targetPos = direction === "LR" ? Position.Left : Position.Top;
@@ -145,7 +159,8 @@ const ArchitectureFlowNode = memo(function ArchitectureFlowNode({
 
   return (
     <div
-      className={`w-[260px] rounded-xl border px-3.5 py-3 transition-all select-none ${
+      style={{ width: `${layoutWidth}px`, minHeight: `${layoutHeight}px` }}
+      className={`rounded-xl border px-3.5 py-3 transition-all select-none flex flex-col justify-between ${
         style.bg
       } ${isSelected ? style.selectedBorder : style.border}`}
     >
@@ -156,15 +171,12 @@ const ArchitectureFlowNode = memo(function ArchitectureFlowNode({
       />
 
       <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="p-1.5 rounded-lg bg-slate-800/90 border border-slate-700/70 shrink-0">
+        <div className="flex items-start gap-2 min-w-0">
+          <div className="p-1.5 rounded-lg bg-slate-800/90 border border-slate-700/70 shrink-0 mt-0.5">
             <IconComp className={`w-3.5 h-3.5 ${style.iconColor}`} />
           </div>
-          <span
-            className="text-xs font-bold text-white leading-snug line-clamp-2 break-words"
-            title={archNode.data.label}
-          >
-            {archNode.data.label}
+          <span className="text-xs font-bold text-white leading-snug break-words">
+            {layoutMeta.displayLabel}
           </span>
         </div>
 
@@ -175,23 +187,17 @@ const ArchitectureFlowNode = memo(function ArchitectureFlowNode({
         </span>
       </div>
 
-      <div className="mt-2.5 flex flex-wrap items-center gap-1">
-        {technologies.slice(0, 3).map((tech) => (
+      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+        {technologies.map((tech) => (
           <span
             key={tech}
-            className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/90 text-gray-300 border border-slate-700/60 truncate max-w-[110px]"
-            title={tech}
+            className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/95 text-slate-200 border border-slate-700/80 whitespace-nowrap"
           >
             {tech}
           </span>
         ))}
-        {technologies.length > 3 && (
-          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">
-            +{technologies.length - 3}
-          </span>
-        )}
         {technologies.length === 0 && (
-          <span className="text-[10px] text-gray-500 font-mono">
+          <span className="text-[10px] text-gray-400 font-mono">
             {fileCount > 0 ? `${fileCount} source file${fileCount === 1 ? "" : "s"}` : "Detected node"}
           </span>
         )}
@@ -206,82 +212,20 @@ const ArchitectureFlowNode = memo(function ArchitectureFlowNode({
   );
 });
 
-interface ArchitectureEdgeData extends Record<string, unknown> {
-  labelText?: string;
-  isConnected?: boolean;
-  isDimmed?: boolean;
-  nodeRects?: BoxRect[];
-  siblingRank?: number;
-}
-
-type ArchitectureRFEdge = Edge<ArchitectureEdgeData, "architectureEdge">;
-
-function samplePathNumbers(
-  edgePath: string,
-  t: number
-): { x: number; y: number } | null {
-  const nums = edgePath.match(/-?\d+(?:\.\d+)?/g);
-  if (!nums || nums.length < 8) return null;
-  const [sx, sy, cx1, cy1, cx2, cy2, tx, ty] = nums.map(Number);
-  const mt = 1 - t;
-  return {
-    x:
-      mt * mt * mt * sx +
-      3 * mt * mt * t * cx1 +
-      3 * mt * t * t * cx2 +
-      t * t * t * tx,
-    y:
-      mt * mt * mt * sy +
-      3 * mt * mt * t * cy1 +
-      3 * mt * t * t * cy2 +
-      t * t * t * ty,
-  };
-}
-
 const ArchitectureFlowEdge = memo(function ArchitectureFlowEdge({
   id,
-  sourceX,
-  sourceY,
-  targetX,
-  targetY,
-  sourcePosition,
-  targetPosition,
   style,
   markerEnd,
   data,
 }: EdgeProps<ArchitectureRFEdge>) {
-  const [edgePath, defaultX, defaultY] = getBezierPath({
-    sourceX,
-    sourceY,
-    sourcePosition,
-    targetX,
-    targetY,
-    targetPosition,
-  });
-
+  const path = data?.routedPath || "";
   const labelText = data?.labelText;
-  let labelX = defaultX;
-  let labelY = defaultY;
-
-  if (labelText && data?.nodeRects && data.nodeRects.length > 0) {
-    const rankOffset = ((data.siblingRank || 0) % 2) * 0.08;
-    const clear = selectClearLabelPoint(
-      (t) => {
-        const adjT = Math.min(0.84, Math.max(0.16, t + (t === 0.5 ? rankOffset : 0)));
-        return samplePathNumbers(edgePath, adjT);
-      },
-      labelText,
-      data.nodeRects
-    );
-    if (clear) {
-      labelX = clear.x;
-      labelY = clear.y;
-    }
-  }
+  const labelX = data?.labelX ?? 0;
+  const labelY = data?.labelY ?? 0;
 
   return (
     <>
-      <BaseEdge id={id} path={edgePath} markerEnd={markerEnd} style={style} />
+      <BaseEdge id={id} path={path} markerEnd={markerEnd} style={style} />
       {labelText && (
         <EdgeLabelRenderer>
           <div
@@ -289,12 +233,13 @@ const ArchitectureFlowEdge = memo(function ArchitectureFlowEdge({
               position: "absolute",
               transform: `translate(-50%, -50%) translate(${labelX}px,${labelY}px)`,
               pointerEvents: "none",
-              opacity: data?.isDimmed ? 0.35 : 1,
+              opacity: data?.isDimmed ? 0.85 : 1,
+              zIndex: data?.isConnected ? 30 : 15,
             }}
-            className={`px-1.5 py-0.5 rounded font-mono text-[10px] border shadow-sm whitespace-nowrap ${
+            className={`px-2 py-0.5 rounded font-mono text-[10px] border shadow-md whitespace-nowrap ${
               data?.isConnected
-                ? "bg-slate-950/95 text-cyan-200 border-cyan-500/40"
-                : "bg-slate-950/92 text-slate-300 border-slate-800/90"
+                ? "bg-slate-950 text-cyan-200 border-cyan-400/60"
+                : "bg-slate-950 text-slate-200 border-slate-700"
             }`}
           >
             {labelText}
@@ -318,7 +263,7 @@ interface ArchitectureVisualGraphProps {
   edges: ArchEdge[];
   selectedNodeId: string | null;
   repoName: string;
-  onSelectNode: (node: ArchNode) => void;
+  onSelectNode: (node: ArchNode | null) => void;
 }
 
 function VisualGraphCanvas({
@@ -328,8 +273,7 @@ function VisualGraphCanvas({
   repoName,
   onSelectNode,
 }: ArchitectureVisualGraphProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const { fitView, getNodes } = useReactFlow();
+  const { fitView } = useReactFlow();
   const [direction, setDirection] = useState<LayoutDirection>("TB");
   const [exportingFormat, setExportingFormat] = useState<ExportFormat | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -337,6 +281,11 @@ function VisualGraphCanvas({
   const layout = useMemo(
     () => computeDagreLayout(nodes, edges, direction),
     [nodes, edges, direction]
+  );
+
+  const routedEdges = useMemo(
+    () => routeArchitectureEdges(layout.nodes, layout.edges, direction),
+    [layout.nodes, layout.edges, direction]
   );
 
   const flowNodes: ArchitectureRFNode[] = useMemo(
@@ -351,70 +300,64 @@ function VisualGraphCanvas({
           archNode: n,
           direction,
           isSelected: selectedNodeId === n.id,
+          layoutWidth: n.layoutWidth,
+          layoutHeight: n.layoutHeight,
+          layoutMeta: n.layoutMeta,
         },
         selected: selectedNodeId === n.id,
       })),
     [layout.nodes, direction, selectedNodeId]
   );
 
-  const flowEdges: ArchitectureRFEdge[] = useMemo(() => {
-    const nodeRects: BoxRect[] = layout.nodes.map((n) => ({
-      x: n.position.x,
-      y: n.position.y,
-      width: n.layoutWidth,
-      height: n.layoutHeight,
-    }));
-    const sourceSeen = new Map<string, number>();
+  const flowEdges: ArchitectureRFEdge[] = useMemo(
+    () =>
+      layout.edges.map((e) => {
+        const route = routedEdges.get(e.id);
+        const hasSelection = Boolean(selectedNodeId);
+        const isConnected =
+          hasSelection &&
+          (e.source === selectedNodeId || e.target === selectedNodeId);
+        const isDimmed = hasSelection && !isConnected;
+        const isInferred = e.relationship_type === "inferred";
 
-    return layout.edges.map((e) => {
-      const siblingRank = sourceSeen.get(e.source) || 0;
-      sourceSeen.set(e.source, siblingRank + 1);
-
-      const isConnected =
-        Boolean(selectedNodeId) &&
-        (e.source === selectedNodeId || e.target === selectedNodeId);
-      const isDimmed = Boolean(selectedNodeId) && !isConnected;
-      const isInferred = e.relationship_type === "inferred";
-      const rawLabel = (e.label || "").trim();
-      const canvasLabel =
-        rawLabel.length > 28 ? `${rawLabel.slice(0, 26)}…` : rawLabel || undefined;
-
-      return {
-        id: e.id,
-        source: e.source,
-        target: e.target,
-        type: "architectureEdge",
-        animated: isConnected && !isInferred,
-        zIndex: isConnected ? 20 : 1,
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          width: 15,
-          height: 15,
-          color: isConnected ? "#22d3ee" : "#64748b",
-        },
-        style: {
-          stroke: isConnected ? "#22d3ee" : "#475569",
-          strokeWidth: isConnected ? 2.4 : 1.4,
-          strokeDasharray: isInferred ? "5 4" : undefined,
-          opacity: isDimmed ? 0.28 : 1,
-        },
-        data: {
-          labelText: canvasLabel,
-          isConnected,
-          isDimmed,
-          nodeRects,
-          siblingRank,
-        },
-      };
-    });
-  }, [layout.edges, layout.nodes, selectedNodeId]);
+        return {
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          type: "architectureEdge",
+          animated: isConnected && !isInferred,
+          zIndex: isConnected ? 20 : 2,
+          markerEnd: {
+            type: MarkerType.ArrowClosed,
+            width: 16,
+            height: 16,
+            color: isConnected ? "#22d3ee" : hasSelection ? "#64748b" : "#cbd5e1",
+          },
+          style: {
+            stroke: isConnected ? "#22d3ee" : hasSelection ? "#64748b" : "#94a3b8",
+            strokeWidth: isConnected ? 2.5 : 1.75,
+            strokeDasharray: isInferred ? "6 4" : undefined,
+            opacity: isDimmed ? 0.72 : 1,
+          },
+          data: {
+            routedPath: route?.pathD || "",
+            labelX: route?.labelX ?? 0,
+            labelY: route?.labelY ?? 0,
+            labelText: route?.labelText,
+            isConnected,
+            isDimmed,
+          },
+        };
+      }),
+    [layout.edges, routedEdges, selectedNodeId]
+  );
 
   const fitPadding = useMemo(
     () => ({
-      top: "26px" as const,
-      right: "30px" as const,
-      bottom: "118px" as const,
-      left: "48px" as const,
+      top: "20px" as const,
+      right: "24px" as const,
+      bottom: "102px" as const,
+      left: "44px" as const,
     }),
     []
   );
@@ -426,6 +369,25 @@ function VisualGraphCanvas({
     return () => clearTimeout(timer);
   }, [direction, nodes.length, edges.length, fitView, fitPadding]);
 
+  // Escape key clears active selection when Visual Graph is active
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !selectedNodeId) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      onSelectNode(null);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [selectedNodeId, onSelectNode]);
+
   const handleNodeClick = useCallback(
     (_event: React.MouseEvent, rfNode: ArchitectureRFNode) => {
       onSelectNode(rfNode.data.archNode);
@@ -433,27 +395,20 @@ function VisualGraphCanvas({
     [onSelectNode]
   );
 
+  const handlePaneClick = useCallback(() => {
+    onSelectNode(null);
+  }, [onSelectNode]);
+
   const handleExport = async (format: ExportFormat) => {
     setExportError(null);
     setExportingFormat(format);
     try {
-      const measuredMap = new Map(getNodes().map((n) => [n.id, n]));
-      const exportNodes: Node[] = flowNodes.map((fn) => {
-        const live = measuredMap.get(fn.id);
-        return live
-          ? {
-              ...fn,
-              measured: live.measured ?? fn.measured,
-              width: live.width ?? fn.width,
-              height: live.height ?? fn.height,
-            }
-          : fn;
-      });
       await exportFlowDiagram({
-        containerElement: containerRef.current,
-        nodes: exportNodes,
+        nodes: flowNodes,
         edges: layout.edges,
         repoName,
+        direction,
+        routedEdges,
         format,
       });
     } catch (err) {
@@ -491,6 +446,18 @@ function VisualGraphCanvas({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {selectedNodeId && (
+            <button
+              type="button"
+              onClick={() => onSelectNode(null)}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-cyan-500/40 text-cyan-200 flex items-center gap-1.5 transition-colors"
+              title="Clear selected component (Esc)"
+            >
+              <X className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Clear Selection</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setDirection((prev) => (prev === "TB" ? "LR" : "TB"))}
@@ -525,7 +492,7 @@ function VisualGraphCanvas({
             disabled={exportingFormat !== null}
             onClick={() => handleExport("png")}
             className="px-2.5 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-200 flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            title="Export diagram as PNG"
+            title="Export complete diagram as PNG"
           >
             {exportingFormat === "png" ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -540,7 +507,7 @@ function VisualGraphCanvas({
             disabled={exportingFormat !== null}
             onClick={() => handleExport("svg")}
             className="px-2.5 py-1.5 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            title="Export diagram as SVG"
+            title="Export complete diagram as SVG"
           >
             {exportingFormat === "svg" ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -559,16 +526,14 @@ function VisualGraphCanvas({
       )}
 
       {/* React Flow Viewport Container */}
-      <div
-        ref={containerRef}
-        className="w-full h-[460px] sm:h-[560px] lg:h-[620px] bg-gray-950"
-      >
+      <div className="w-full h-[460px] sm:h-[560px] lg:h-[620px] bg-gray-950">
         <ReactFlow
           nodes={flowNodes}
           edges={flowEdges}
           nodeTypes={NODE_TYPES}
           edgeTypes={EDGE_TYPES}
           onNodeClick={handleNodeClick}
+          onPaneClick={handlePaneClick}
           fitView
           fitViewOptions={{ padding: fitPadding }}
           minZoom={0.2}
@@ -589,10 +554,10 @@ function VisualGraphCanvas({
             }}
             maskColor="rgba(2, 6, 23, 0.78)"
             style={{
-              width: 148,
-              height: 100,
+              width: 144,
+              height: 94,
               backgroundColor: "#0f172a",
-              border: "1px solid rgba(51, 65, 85, 0.7)",
+              border: "1px solid rgba(51, 65, 85, 0.75)",
               borderRadius: "0.75rem",
             }}
           />
@@ -602,14 +567,16 @@ function VisualGraphCanvas({
       {/* Edge Legend */}
       <div className="px-4 py-2.5 bg-gray-900/70 border-t border-border/50 flex flex-wrap items-center gap-4 text-[11px] text-gray-400 font-mono">
         <span className="flex items-center gap-1.5">
-          <span className="inline-block w-5 h-0.5 bg-cyan-400" />
+          <span className="inline-block w-5 h-0.5 bg-slate-300" />
           Verified relation
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="inline-block w-5 h-0.5 border-b border-dashed border-slate-400" />
+          <span className="inline-block w-5 h-0.5 border-b border-dashed border-slate-300" />
           Inferred dependency
         </span>
-        <span className="ml-auto text-gray-500">Click any node to inspect details</span>
+        <span className="ml-auto text-gray-500">
+          Click node to inspect • Click canvas or press Esc to deselect
+        </span>
       </div>
     </div>
   );

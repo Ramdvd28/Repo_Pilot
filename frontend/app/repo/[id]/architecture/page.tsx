@@ -24,6 +24,7 @@ import {
   CheckCircle2,
   GitFork,
   LayoutGrid,
+  X,
 } from "lucide-react";
 import { api, ApiError } from "@/services/api";
 import { Repository, ArchitectureGraphResponse, ArchNode } from "@/types/repo";
@@ -31,7 +32,9 @@ import { RepoNotFound } from "@/components/RepoNotFound";
 import { ArchitectureVisualGraph } from "@/components/ArchitectureVisualGraph";
 import { ArchitectureTreeView } from "@/components/ArchitectureTreeView";
 import {
+  dedupeDisplayTechnologies,
   filterArchitectureNodes,
+  formatArchNodeLabel,
   getNodeConnections,
   getSafeArchitectureFileUrl,
   resolveCategoryForNodeSelection,
@@ -104,9 +107,7 @@ export default function ArchitectureVisualizationPage() {
 
       const graphData = await api.getArchitectureGraph(repoId);
       setGraph(graphData);
-      setSelectedNode(
-        syncSelectionWithCategory(graphData.nodes, "all", null)
-      );
+      setSelectedNode(null);
       setLoading(false);
     } catch (err) {
       setLoading(false);
@@ -129,9 +130,7 @@ export default function ArchitectureVisualizationPage() {
       const freshGraph = await api.generateArchitectureGraph(repoId);
       setGraph(freshGraph);
       setActiveCategory("all");
-      setSelectedNode(
-        syncSelectionWithCategory(freshGraph.nodes, "all", null)
-      );
+      setSelectedNode(null);
     } catch (err) {
       if (err instanceof ApiError) setError(err.message);
       else setError("Failed to re-analyze repository architecture.");
@@ -147,8 +146,9 @@ export default function ArchitectureVisualizationPage() {
     );
   };
 
-  const handleInspectNode = (node: ArchNode, scrollIntoView: boolean = false) => {
+  const handleInspectNode = (node: ArchNode | null, scrollIntoView: boolean = false) => {
     setSelectedNode(node);
+    if (!node) return;
     setActiveCategory((prev) => resolveCategoryForNodeSelection(node, prev));
 
     if (scrollIntoView && inspectorRef.current) {
@@ -212,7 +212,7 @@ export default function ArchitectureVisualizationPage() {
   const selectedConnections = selectedNode
     ? getNodeConnections(selectedNode.id, graph?.nodes || [], graph?.edges || [])
     : { incoming: [], outgoing: [] };
-  const selectedTechnologies = selectedNode?.data.technologies || [];
+  const selectedTechnologies = dedupeDisplayTechnologies(selectedNode?.data.technologies);
   const selectedFiles = selectedNode?.data.files || [];
 
   if (loading) {
@@ -469,14 +469,29 @@ export default function ArchitectureVisualizationPage() {
           ref={inspectorRef}
           className="bg-surface/90 border border-border rounded-2xl p-6 space-y-5 shadow-xl lg:sticky lg:top-6 self-start"
         >
-          <div className="flex items-center justify-between border-b border-border pb-3">
+          <div className="flex items-center justify-between gap-2 border-b border-border pb-3">
             <h3 className="text-sm font-bold text-white uppercase tracking-wider flex items-center gap-2">
               <Info className="w-4 h-4 text-cyan-400" />
               <span>Component Inspector</span>
             </h3>
-            {selectedNode && (
-              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                Inspecting
+            {selectedNode ? (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                  Inspecting
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleInspectNode(null, false)}
+                  className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white border border-border flex items-center gap-1 transition-colors"
+                  title="Clear Selection"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Clear</span>
+                </button>
+              </div>
+            ) : (
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-gray-800 text-gray-400 border border-border">
+                Overview
               </span>
             )}
           </div>
@@ -487,7 +502,9 @@ export default function ArchitectureVisualizationPage() {
                 <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded bg-cyan-900 text-cyan-200 border border-cyan-400/30">
                   {selectedNode.data.category}
                 </span>
-                <h4 className="text-base font-bold text-white">{selectedNode.data.label}</h4>
+                <h4 className="text-base font-bold text-white break-words">
+                  {formatArchNodeLabel(selectedNode.data.label)}
+                </h4>
                 <p className="text-xs text-cyan-100 leading-relaxed font-sans">
                   {selectedNode.data.description}
                 </p>
@@ -642,7 +659,62 @@ export default function ArchitectureVisualizationPage() {
               </div>
             </div>
           ) : (
-            <p className="text-xs text-gray-400 italic">Select a component node on the canvas to inspect details.</p>
+            <div className="space-y-4">
+              <div className="p-4 rounded-xl bg-gray-900/70 border border-border/80 space-y-2">
+                <div className="text-xs font-semibold text-white">No Component Selected</div>
+                <p className="text-xs text-gray-400 leading-relaxed">
+                  Click any node in the Visual Graph, Tree View, or Component Cards to inspect its technologies, evidence provenance, source files, and connections.
+                </p>
+              </div>
+
+              {graph && (
+                <div className="space-y-2 text-xs">
+                  <div className="flex justify-between py-2 border-b border-border/50 text-gray-400">
+                    <span>Repository Type</span>
+                    <span className="font-semibold text-cyan-300">
+                      {REPO_TYPE_LABELS[graph.repository_type || "unknown"] || graph.repository_type}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-3 py-2 border-b border-border/50 text-gray-400">
+                    <span className="shrink-0">Entrypoint</span>
+                    <span className="font-mono text-gray-200 truncate text-right">
+                      {graph.entrypoint || "Not confidently identified"}
+                    </span>
+                  </div>
+                  <div className="flex justify-between py-2 border-b border-border/50 text-gray-400">
+                    <span>Components / Edges</span>
+                    <span className="font-mono text-gray-200">
+                      {graph.total_nodes} / {graph.total_edges}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {filteredNodes.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+                    Components in View ({filteredNodes.length})
+                  </h4>
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                    {filteredNodes.map((node) => (
+                      <button
+                        type="button"
+                        key={node.id}
+                        onClick={() => handleInspectNode(node, false)}
+                        className="w-full text-left px-3 py-2 rounded-lg bg-gray-900/80 hover:bg-gray-800 border border-border/70 hover:border-cyan-500/40 flex items-center justify-between gap-2 text-xs transition-colors"
+                      >
+                        <span className="font-medium text-gray-200 break-words">
+                          {formatArchNodeLabel(node.data.label)}
+                        </span>
+                        <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-gray-800 text-cyan-300 border border-border shrink-0">
+                          {node.data.category}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

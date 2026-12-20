@@ -35,22 +35,63 @@ export function filterArchitectureNodes(
 }
 
 /**
+ * Deduplicates equivalent display technologies (for example merging legacy
+ * cached `"MongoDB (Docker Compose)"` into `"MongoDB"`) while preserving
+ * genuinely distinct technologies.
+ */
+export function dedupeDisplayTechnologies(technologies?: string[] | null): string[] {
+  if (!technologies || technologies.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const raw of technologies) {
+    const cleaned = (raw || "")
+      .replace(/^(MongoDB|PostgreSQL|MySQL|Redis)\s+\(Docker Compose\)$/i, "$1")
+      .trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+/**
+ * Formats a node label cleanly while collapsing legacy cached duplicate Docker
+ * Compose parentheticals (e.g. "Data Store (MongoDB, MongoDB (Docker Compose))").
+ */
+export function formatArchNodeLabel(label: string): string {
+  const src = label || "Component";
+  const openIdx = src.indexOf(" (");
+  if (openIdx === -1 || !src.endsWith(")")) return src;
+  const prefix = src.slice(0, openIdx);
+  const inner = src
+    .slice(openIdx + 2, -1)
+    .replace(/\s+\(Docker Compose\)/gi, "");
+  const parts = inner.split(",").map((p) => p.trim()).filter(Boolean);
+  const deduped = dedupeDisplayTechnologies(parts);
+  return deduped.length > 0 ? `${prefix} (${deduped.join(", ")})` : prefix;
+}
+
+/**
  * Keeps the selected node synchronized when the user changes category filters.
- * Preserves the current selection if it remains visible; otherwise selects the
- * first node in the newly filtered category (or null if empty).
+ * Preserves an explicit empty (`null`) selection rather than forcing the first
+ * node, keeps current selection when still visible, otherwise picks the first
+ * node in the newly filtered category (or null if empty).
  */
 export function syncSelectionWithCategory(
   nodes: ArchNode[],
   activeCategory: string,
   currentSelected: ArchNode | null
 ): ArchNode | null {
+  if (!currentSelected) return null;
   const filtered = filterArchitectureNodes(nodes, activeCategory);
   if (filtered.length === 0) return null;
 
-  if (currentSelected) {
-    const stillVisible = filtered.find((n) => n.id === currentSelected.id);
-    if (stillVisible) return stillVisible;
-  }
+  const stillVisible = filtered.find((n) => n.id === currentSelected.id);
+  if (stillVisible) return stillVisible;
 
   return filtered[0];
 }

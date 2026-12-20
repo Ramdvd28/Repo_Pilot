@@ -1332,13 +1332,13 @@ class ArchitectureAnalyzer:
                 ):
                     svc = svc_match.group(1).lower()
                     if "mongo" in svc:
-                        db_tracker.record("MongoDB (Docker Compose)", rel_path, ORIGIN_CONFIGURATION)
+                        db_tracker.record("MongoDB", rel_path, ORIGIN_CONFIGURATION)
                     elif "postgres" in svc:
-                        db_tracker.record("PostgreSQL (Docker Compose)", rel_path, ORIGIN_CONFIGURATION)
+                        db_tracker.record("PostgreSQL", rel_path, ORIGIN_CONFIGURATION)
                     elif "mysql" in svc:
-                        db_tracker.record("MySQL (Docker Compose)", rel_path, ORIGIN_CONFIGURATION)
+                        db_tracker.record("MySQL", rel_path, ORIGIN_CONFIGURATION)
                     elif "redis" in svc:
-                        db_tracker.record("Redis (Docker Compose)", rel_path, ORIGIN_CONFIGURATION)
+                        db_tracker.record("Redis", rel_path, ORIGIN_CONFIGURATION)
 
             # UI / route / SQL signals ONLY from production files
             if file_origin == ORIGIN_PRODUCTION_SOURCE:

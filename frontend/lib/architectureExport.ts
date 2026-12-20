@@ -1,11 +1,14 @@
-import { toPng } from "html-to-image";
 import { getViewportForBounds, type Node, type Rect } from "@xyflow/react";
-import type { ArchEdge } from "../types/repo";
+import type { ArchEdge, ArchNode } from "../types/repo";
 import {
   DEFAULT_NODE_HEIGHT,
   DEFAULT_NODE_WIDTH,
-  selectClearLabelPoint,
+  measureNodeCardSize,
+  routeArchitectureEdges,
   type BoxRect,
+  type LayoutDirection,
+  type LayoutedArchNode,
+  type RoutedEdgeGeometry,
 } from "./architectureLayout";
 
 export type ExportFormat = "png" | "svg";
@@ -19,69 +22,51 @@ export interface ExportViewportBox {
   bounds: Rect;
 }
 
-export interface RenderedEdgeGeometry {
-  id: string;
-  source: string;
-  target: string;
-  label?: string;
-  relationshipType?: string;
-  pathD?: string;
-  labelX?: number;
-  labelY?: number;
-}
-
 const SVG_CATEGORY_PALETTE: Record<
   string,
-  { border: string; badgeBg: string; badgeText: string; badgeBorder: string; accent: string }
+  { border: string; badgeBg: string; badgeText: string; badgeBorder: string }
 > = {
   core: {
     border: "#06b6d4",
     badgeBg: "#083344",
     badgeText: "#67e8f9",
     badgeBorder: "#0891b2",
-    accent: "#22d3ee",
   },
   frontend: {
     border: "#0284c7",
     badgeBg: "#0c4a6e",
     badgeText: "#7dd3fc",
     badgeBorder: "#0369a1",
-    accent: "#38bdf8",
   },
   backend: {
     border: "#4f46e5",
     badgeBg: "#1e1b4b",
     badgeText: "#a5b4fc",
     badgeBorder: "#4338ca",
-    accent: "#818cf8",
   },
   database: {
     border: "#059669",
     badgeBg: "#064e3b",
     badgeText: "#6ee7b7",
     badgeBorder: "#047857",
-    accent: "#34d399",
   },
   ai: {
     border: "#7c3aed",
     badgeBg: "#2e1065",
     badgeText: "#c4b5fd",
     badgeBorder: "#6d28d9",
-    accent: "#a78bfa",
   },
   external: {
     border: "#d97706",
     badgeBg: "#451a03",
     badgeText: "#fcd34d",
     badgeBorder: "#b45309",
-    accent: "#fbbf24",
   },
   module: {
     border: "#475569",
     badgeBg: "#1e293b",
     badgeText: "#cbd5e1",
     badgeBorder: "#475569",
-    accent: "#94a3b8",
   },
 };
 
@@ -97,24 +82,17 @@ export function sanitizeExportFilename(
   return `${clean || "repository"}-architecture.${format}`;
 }
 
-export function resolveExportNodeRect(node: Node): {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-} {
+export function resolveExportNodeRect(node: Node): BoxRect {
   const anyNode = node as Node & {
     layoutWidth?: number;
     layoutHeight?: number;
     initialWidth?: number;
     initialHeight?: number;
-    data?: { archNode?: { data?: { technologies?: string[]; label?: string } } };
+    data?: { archNode?: ArchNode };
   };
 
-  const techs = anyNode.data?.archNode?.data?.technologies || [];
-  const label = anyNode.data?.archNode?.data?.label || "";
-  const estimatedHeight =
-    techs.length > 0 ? (label.length > 26 ? 132 : 124) : DEFAULT_NODE_HEIGHT;
+  const archNode = anyNode.data?.archNode;
+  const dynamicMeta = archNode ? measureNodeCardSize(archNode) : null;
 
   const width =
     (typeof node.measured?.width === "number" && node.measured.width > 0
@@ -127,6 +105,7 @@ export function resolveExportNodeRect(node: Node): {
     (typeof anyNode.layoutWidth === "number" && anyNode.layoutWidth > 0
       ? anyNode.layoutWidth
       : undefined) ??
+    dynamicMeta?.width ??
     DEFAULT_NODE_WIDTH;
 
   const height =
@@ -140,7 +119,8 @@ export function resolveExportNodeRect(node: Node): {
     (typeof anyNode.layoutHeight === "number" && anyNode.layoutHeight > 0
       ? anyNode.layoutHeight
       : undefined) ??
-    estimatedHeight;
+    dynamicMeta?.height ??
+    DEFAULT_NODE_HEIGHT;
 
   return {
     x: Number.isFinite(node.position?.x) ? node.position.x : 0,
@@ -150,7 +130,10 @@ export function resolveExportNodeRect(node: Node): {
   };
 }
 
-export function computeGraphBoundsFromNodes(nodes: Node[]): Rect | null {
+export function computeGraphBoundsFromNodes(
+  nodes: Node[],
+  routes?: RoutedEdgeGeometry[]
+): Rect | null {
   if (!nodes || nodes.length === 0) return null;
 
   let minX = Infinity;
@@ -166,6 +149,23 @@ export function computeGraphBoundsFromNodes(nodes: Node[]): Rect | null {
     maxY = Math.max(maxY, r.y + r.height);
   }
 
+  if (routes) {
+    for (const route of routes) {
+      for (const pt of route.points) {
+        minX = Math.min(minX, pt.x - 16);
+        minY = Math.min(minY, pt.y - 16);
+        maxX = Math.max(maxX, pt.x + 16);
+        maxY = Math.max(maxY, pt.y + 16);
+      }
+      if (route.labelRect) {
+        minX = Math.min(minX, route.labelRect.x);
+        minY = Math.min(minY, route.labelRect.y);
+        maxX = Math.max(maxX, route.labelRect.x + route.labelRect.width);
+        maxY = Math.max(maxY, route.labelRect.y + route.labelRect.height);
+      }
+    }
+  }
+
   return {
     x: minX,
     y: minY,
@@ -178,7 +178,7 @@ export function computeExportViewportBox(nodes: Node[]): ExportViewportBox | nul
   const bounds = computeGraphBoundsFromNodes(nodes);
   if (!bounds) return null;
 
-  const padding = 80;
+  const padding = 72;
   const width = Math.max(880, Math.ceil(bounds.width + padding * 2));
   const height = Math.max(540, Math.ceil(bounds.height + padding * 2));
   const viewport = getViewportForBounds(
@@ -187,7 +187,7 @@ export function computeExportViewportBox(nodes: Node[]): ExportViewportBox | nul
     height,
     0.2,
     1.15,
-    "76px"
+    "68px"
   );
 
   return {
@@ -209,227 +209,112 @@ function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-function wrapCardLabel(label: string, maxCharsPerLine: number = 20): string[] {
-  const trimmed = (label || "Component").trim();
-  if (trimmed.length <= maxCharsPerLine) return [trimmed];
-
-  const words = trimmed.split(/\s+/);
-  const lines: string[] = [];
-  let current = "";
-
-  for (const word of words) {
-    const next = current ? `${current} ${word}` : word;
-    if (next.length <= maxCharsPerLine) {
-      current = next;
-    } else if (!current) {
-      lines.push(`${word.slice(0, maxCharsPerLine - 1)}…`);
-      current = "";
-    } else {
-      lines.push(current);
-      current = word;
-    }
-    if (lines.length === 2) break;
-  }
-
-  if (current && lines.length < 2) {
-    lines.push(
-      current.length > maxCharsPerLine
-        ? `${current.slice(0, maxCharsPerLine - 1)}…`
-        : current
-    );
-  } else if (lines.length === 2 && lines.join(" ").length < trimmed.length) {
-    if (!lines[1].endsWith("…")) {
-      lines[1] =
-        lines[1].length >= maxCharsPerLine
-          ? `${lines[1].slice(0, maxCharsPerLine - 1)}…`
-          : `${lines[1]}…`;
-    }
-  }
-
-  return lines;
+function toLayoutedArchNodes(nodes: Node[]): LayoutedArchNode[] {
+  return nodes.map((n) => {
+    const anyNode = n as Node & {
+      layoutWidth?: number;
+      layoutHeight?: number;
+      data?: { archNode?: ArchNode };
+    };
+    const r = resolveExportNodeRect(n);
+    const archNode: ArchNode = anyNode.data?.archNode || {
+      id: n.id,
+      type: n.type || "customNode",
+      position: { x: r.x, y: r.y },
+      data: {
+        label: n.id,
+        category: "module",
+        description: "",
+        technologies: [],
+        files: [],
+      },
+    };
+    const meta = measureNodeCardSize(archNode);
+    return {
+      ...archNode,
+      position: { x: r.x, y: r.y },
+      layoutWidth: r.width,
+      layoutHeight: r.height,
+      layoutMeta: meta,
+    };
+  });
 }
 
-function buildFallbackEdgeGeometry(
-  sourceRect: { x: number; y: number; width: number; height: number },
-  targetRect: { x: number; y: number; width: number; height: number }
-): { pathD: string; labelX: number; labelY: number } {
-  const sx = sourceRect.x + sourceRect.width / 2;
-  const sy = sourceRect.y + sourceRect.height;
-  const tx = targetRect.x + targetRect.width / 2;
-  const ty = targetRect.y;
-
-  // Use smooth cubic bezier matching React Flow default curve
-  const cy1 = sy + Math.max(32, Math.abs(ty - sy) * 0.45);
-  const cy2 = ty - Math.max(32, Math.abs(ty - sy) * 0.45);
-  const pathD = `M ${sx} ${sy} C ${sx} ${cy1}, ${tx} ${cy2}, ${tx} ${ty}`;
-  return {
-    pathD,
-    labelX: (sx + tx) / 2,
-    labelY: (sy + ty) / 2,
-  };
-}
-
-export interface DomEdgeSample {
-  pathD?: string;
-  sampleAt?: (t: number) => { x: number; y: number } | null;
-}
-
-function collectDomEdgeGeometries(
-  containerElement: HTMLElement | null,
-  edges: ArchEdge[]
-): Map<string, DomEdgeSample> {
-  const result = new Map<string, DomEdgeSample>();
-  if (!containerElement) return result;
-
-  for (const edge of edges) {
-    const escapedId = edge.id.replace(/["\\]/g, "\\$&");
-    const edgeEl = containerElement.querySelector(
-      `.react-flow__edge[data-id="${escapedId}"]`
-    );
-    const pathEl = edgeEl?.querySelector(
-      "path.react-flow__edge-path"
-    ) as SVGPathElement | null;
-    const pathD = pathEl?.getAttribute("d") || undefined;
-
-    if (pathD) {
-      result.set(edge.id, {
-        pathD,
-        sampleAt:
-          pathEl && typeof pathEl.getTotalLength === "function"
-            ? (t: number) => {
-                try {
-                  const len = pathEl.getTotalLength();
-                  if (!Number.isFinite(len) || len <= 0) return null;
-                  const pt = pathEl.getPointAtLength(len * t);
-                  return { x: pt.x, y: pt.y };
-                } catch {
-                  return null;
-                }
-              }
-            : undefined,
-      });
-    }
-  }
-
-  return result;
-}
-
-function sampleCubicBezierPoint(
-  sx: number,
-  sy: number,
-  cx1: number,
-  cy1: number,
-  cx2: number,
-  cy2: number,
-  tx: number,
-  ty: number,
-  t: number
-): { x: number; y: number } {
-  const mt = 1 - t;
-  const x =
-    mt * mt * mt * sx +
-    3 * mt * mt * t * cx1 +
-    3 * mt * t * t * cx2 +
-    t * t * t * tx;
-  const y =
-    mt * mt * mt * sy +
-    3 * mt * mt * t * cy1 +
-    3 * mt * t * t * cy2 +
-    t * t * t * ty;
-  return { x, y };
+export interface RenderedDiagramDocument {
+  svg: string;
+  width: number;
+  height: number;
 }
 
 /**
- * Generates a compact, self-contained pure-vector SVG diagram containing all
- * graph nodes, directional edge curves, arrowheads, and labels without clipping.
+ * Generates a compact, self-contained pure-vector SVG diagram representing the
+ * complete unselected architecture graph with obstacle-aware connection routes,
+ * opaque readable edge labels, and unwrapped complete component/tech labels.
+ * Used as the single shared representation for both SVG and PNG exports.
  */
 export function buildArchitectureSvg({
   nodes,
   edges,
   repoName,
-  domEdges,
+  direction = "TB",
+  routedEdges,
 }: {
   nodes: Node[];
   edges: ArchEdge[];
   repoName: string;
-  domEdges?: Map<string, DomEdgeSample>;
-}): string {
-  const bounds = computeGraphBoundsFromNodes(nodes);
+  direction?: LayoutDirection;
+  routedEdges?: Map<string, RoutedEdgeGeometry>;
+}): RenderedDiagramDocument {
+  if (!nodes || nodes.length === 0) {
+    throw new Error("Cannot export an empty architecture diagram.");
+  }
+
+  const layoutedNodes = toLayoutedArchNodes(nodes);
+  const routes =
+    routedEdges || routeArchitectureEdges(layoutedNodes, edges, direction);
+
+  const bounds = computeGraphBoundsFromNodes(nodes, Array.from(routes.values()));
   if (!bounds) {
     throw new Error("Cannot export an empty architecture diagram.");
   }
 
-  const padding = 80;
-  const rectById = new Map<string, BoxRect>();
-  const allNodeRects: BoxRect[] = [];
-  for (const n of nodes) {
-    const r = resolveExportNodeRect(n);
-    rectById.set(n.id, r);
-    allNodeRects.push(r);
-  }
+  const paddingX = 68;
+  const paddingTop = 76;
+  const paddingBottom = 64;
+  const width = Math.max(880, Math.ceil(bounds.width + paddingX * 2));
+  const height = Math.max(540, Math.ceil(bounds.height + paddingTop + paddingBottom));
 
-  const width = Math.max(880, Math.ceil(bounds.width + padding * 2));
-  const height = Math.max(540, Math.ceil(bounds.height + padding * 2));
-
-  const extraX = Math.max(0, (width - (bounds.width + padding * 2)) / 2);
-  const extraY = Math.max(0, (height - (bounds.height + padding * 2)) / 2);
-  const offsetX = Math.round(padding + extraX - bounds.x);
-  const offsetY = Math.round(padding + extraY - bounds.y);
+  const extraX = Math.max(0, (width - (bounds.width + paddingX * 2)) / 2);
+  const extraY = Math.max(0, (height - (bounds.height + paddingTop + paddingBottom)) / 2);
+  const offsetX = Math.round(paddingX + extraX - bounds.x);
+  const offsetY = Math.round(paddingTop + extraY - bounds.y);
 
   const edgeSvgParts: string[] = [];
   const labelSvgParts: string[] = [];
-  const placedLabelRects: BoxRect[] = [];
 
   for (const edge of edges) {
-    const src = rectById.get(edge.source);
-    const dst = rectById.get(edge.target);
-    if (!src || !dst) continue;
-
-    const geom = domEdges?.get(edge.id);
-    const fallback = buildFallbackEdgeGeometry(src, dst);
-    const pathD = geom?.pathD || fallback.pathD;
+    const route = routes.get(edge.id);
+    if (!route || !route.pathD) continue;
     const isInferred = edge.relationship_type === "inferred";
-    const stroke = "#64748b";
 
     edgeSvgParts.push(
-      `<path d="${escapeXml(pathD)}" fill="none" stroke="${stroke}" stroke-width="1.75"${
-        isInferred ? ' stroke-dasharray="5 4"' : ""
+      `<path d="${escapeXml(
+        route.pathD
+      )}" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"${
+        isInferred ? ' stroke-dasharray="6 4"' : ""
       } marker-end="url(#arch-arrow)" />`
     );
 
-    const rawLabel = (edge.label || "").trim();
-    if (rawLabel) {
-      const displayLabel =
-        rawLabel.length > 28 ? `${rawLabel.slice(0, 26)}…` : rawLabel;
-      const sx = src.x + src.width / 2;
-      const sy = src.y + src.height;
-      const tx = dst.x + dst.width / 2;
-      const ty = dst.y;
-      const cy1 = sy + Math.max(32, Math.abs(ty - sy) * 0.45);
-      const cy2 = ty - Math.max(32, Math.abs(ty - sy) * 0.45);
-
-      const sampler =
-        geom?.sampleAt ||
-        ((t: number) => sampleCubicBezierPoint(sx, sy, sx, cy1, tx, cy2, tx, ty, t));
-
-      const clear = selectClearLabelPoint(
-        sampler,
-        displayLabel,
-        allNodeRects,
-        placedLabelRects
-      );
-      const lx = clear?.x ?? fallback.labelX;
-      const ly = clear?.y ?? fallback.labelY;
-      if (clear?.rect) placedLabelRects.push(clear.rect);
-
-      const pillW = Math.max(48, Math.round(displayLabel.length * 6.2 + 16));
-      const pillH = 20;
+    if (route.labelText) {
+      const displayLabel = route.labelText;
+      const pillW = Math.max(52, Math.round(displayLabel.length * 6.3 + 18));
+      const pillH = 22;
       labelSvgParts.push(
-        `<g transform="translate(${lx.toFixed(1)}, ${ly.toFixed(1)})">` +
+        `<g transform="translate(${route.labelX.toFixed(1)}, ${route.labelY.toFixed(1)})">` +
           `<rect x="${(-pillW / 2).toFixed(1)}" y="${(-pillH / 2).toFixed(
             1
-          )}" width="${pillW}" height="${pillH}" rx="4" fill="#020617" fill-opacity="0.92" stroke="#1e293b" stroke-width="1" />` +
-          `<text x="0" y="3.5" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(
+          )}" width="${pillW}" height="${pillH}" rx="5" fill="#020617" fill-opacity="1" stroke="#334155" stroke-width="1.1" />` +
+          `<text x="0" y="3.5" text-anchor="middle" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="500">${escapeXml(
             displayLabel
           )}</text>` +
           `</g>`
@@ -438,74 +323,56 @@ export function buildArchitectureSvg({
   }
 
   const nodeSvgParts: string[] = [];
-  for (const node of nodes) {
-    const r = rectById.get(node.id)!;
-    const archData = (
-      node.data as {
-        archNode?: {
-          data?: {
-            label?: string;
-            category?: string;
-            technologies?: string[];
-            files?: string[];
-          };
-        };
-      }
-    )?.archNode?.data;
-
-    const category = (archData?.category || "module").toLowerCase();
+  for (const node of layoutedNodes) {
+    const r = {
+      x: node.position.x,
+      y: node.position.y,
+      width: node.layoutWidth,
+      height: node.layoutHeight,
+    };
+    const meta = node.layoutMeta;
+    const category = (node.data.category || "module").toLowerCase();
     const palette = SVG_CATEGORY_PALETTE[category] || SVG_CATEGORY_PALETTE.module;
-    const label = archData?.label || node.id;
-    const techs = archData?.technologies || [];
-    const fileCount = (archData?.files || []).length;
-    const titleLines = wrapCardLabel(label);
+    const fileCount = (node.data.files || []).length;
 
     const catText = category.toUpperCase();
-    const badgeW = Math.max(46, Math.round(catText.length * 6.4 + 14));
+    const badgeW = Math.max(50, Math.round(catText.length * 6.6 + 16));
     const badgeX = r.width - badgeW - 12;
 
-    const titleMarkup = titleLines
+    const titleMarkup = meta.titleLines
       .map(
         (line, idx) =>
-          `<text x="14" y="${28 + idx * 15}" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">${escapeXml(
+          `<text x="14" y="${27 + idx * 17}" fill="#f8fafc" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="700">${escapeXml(
             line
           )}</text>`
       )
       .join("");
 
     const chipParts: string[] = [];
-    let chipX = 14;
-    const chipY = r.height - 32;
-    const maxChipRight = r.width - 14;
+    const techStartY = Math.round(14 + Math.max(24, meta.titleLines.length * 17) + 12);
 
-    if (techs.length > 0) {
-      for (let i = 0; i < Math.min(3, techs.length); i++) {
-        const rawTech = techs[i];
-        const shortTech =
-          rawTech.length > 14 ? `${rawTech.slice(0, 12)}…` : rawTech;
-        const cw = Math.round(shortTech.length * 6.1 + 12);
-        if (chipX + cw > maxChipRight - (techs.length > 3 ? 28 : 0)) break;
-        chipParts.push(
-          `<rect x="${chipX}" y="${chipY}" width="${cw}" height="20" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1" />` +
-            `<text x="${chipX + 6}" y="${chipY + 13.5}" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">${escapeXml(
-              shortTech
-            )}</text>`
-        );
-        chipX += cw + 5;
-      }
-      if (techs.length > 3 && chipX + 26 <= maxChipRight) {
-        chipParts.push(
-          `<rect x="${chipX}" y="${chipY}" width="26" height="20" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1" />` +
-            `<text x="${chipX + 13}" y="${chipY + 13.5}" text-anchor="middle" fill="#67e8f9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5">+${
-              techs.length - 3
-            }</text>`
-        );
-      }
+    if (meta.techRows.length > 0) {
+      meta.techRows.forEach((row, rowIdx) => {
+        let chipX = 14;
+        const chipY = techStartY + rowIdx * 26;
+        for (const tech of row) {
+          const cw = Math.max(42, Math.round(tech.length * 6.3 + 16));
+          chipParts.push(
+            `<rect x="${chipX}" y="${chipY}" width="${cw}" height="20" rx="5" fill="#1e293b" stroke="#334155" stroke-width="1" />` +
+              `<text x="${chipX + 8}" y="${chipY + 13.5}" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(
+                tech
+              )}</text>`
+          );
+          chipX += cw + 6;
+        }
+      });
     } else {
       const fallbackText =
-        fileCount > 0 ? `${fileCount} source file${fileCount === 1 ? "" : "s"}` : "Detected node";
+        fileCount > 0
+          ? `${fileCount} source file${fileCount === 1 ? "" : "s"}`
+          : "Detected node";
       chipParts.push(
-        `<text x="14" y="${r.height - 16}" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(
+        `<text x="14" y="${r.height - 16}" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(
           fallbackText
         )}</text>`
       );
@@ -515,7 +382,7 @@ export function buildArchitectureSvg({
       `<g transform="translate(${Math.round(r.x)}, ${Math.round(r.y)})">` +
         `<rect width="${Math.round(r.width)}" height="${Math.round(
           r.height
-        )}" rx="12" fill="#0f172a" stroke="${palette.border}" stroke-opacity="0.7" stroke-width="1.5" />` +
+        )}" rx="12" fill="#0f172a" stroke="${palette.border}" stroke-opacity="0.85" stroke-width="1.6" />` +
         `<rect x="${badgeX}" y="12" width="${badgeW}" height="18" rx="4" fill="${palette.badgeBg}" stroke="${palette.badgeBorder}" stroke-width="1" />` +
         `<text x="${badgeX + badgeW / 2}" y="24.5" text-anchor="middle" fill="${
           palette.badgeText
@@ -528,24 +395,25 @@ export function buildArchitectureSvg({
     );
   }
 
-  return (
+  const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
     `<defs>` +
-    `<marker id="arch-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">` +
-    `<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b" />` +
+    `<marker id="arch-arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto">` +
+    `<path d="M 1 1.5 L 11 6 L 1 10.5 z" fill="#cbd5e1" />` +
     `</marker>` +
     `</defs>` +
     `<rect width="${width}" height="${height}" fill="#030712" />` +
-    `<text x="20" y="24" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">${escapeXml(
-      `${repoName || "Repository"} — Architecture Diagram`
+    `<text x="24" y="28" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">${escapeXml(
+      `${repoName || "Repository"} — System Architecture`
     )}</text>` +
     `<g transform="translate(${offsetX}, ${offsetY})">` +
     edgeSvgParts.join("") +
     nodeSvgParts.join("") +
     labelSvgParts.join("") +
     `</g>` +
-    `</svg>`
-  );
+    `</svg>`;
+
+  return { svg, width, height };
 }
 
 function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -559,79 +427,81 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 }
 
-function dataUrlToBlob(dataUrl: string): Blob {
-  const parts = dataUrl.split(",");
-  const mimeMatch = parts[0].match(/:(.*?);/);
-  const mime = mimeMatch ? mimeMatch[1] : "image/png";
-  const byteString = atob(parts[1] || "");
-  const buf = new Uint8Array(byteString.length);
-  for (let i = 0; i < byteString.length; i++) {
-    buf[i] = byteString.charCodeAt(i);
+async function rasterizeSvgToPngBlob(
+  svgMarkup: string,
+  width: number,
+  height: number
+): Promise<Blob> {
+  const maxDim = Math.max(width, height);
+  const scale = maxDim <= 2000 ? 2 : maxDim <= 3000 ? 1.5 : 1;
+  const svgBlob = new Blob([svgMarkup], { type: "image/svg+xml;charset=utf-8" });
+  const svgUrl = URL.createObjectURL(svgBlob);
+
+  try {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () =>
+        reject(new Error("Failed to rasterize architecture SVG into PNG image."));
+      img.src = svgUrl;
+    });
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("2D canvas context is unavailable for PNG export.");
+    }
+
+    ctx.fillStyle = "#030712";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.scale(scale, scale);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const pngBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/png")
+    );
+    if (!pngBlob) {
+      throw new Error("Browser failed to encode PNG diagram image.");
+    }
+    return pngBlob;
+  } finally {
+    URL.revokeObjectURL(svgUrl);
   }
-  return new Blob([buf], { type: mime });
 }
 
 export async function exportFlowDiagram({
-  containerElement,
   nodes,
   edges,
   repoName,
+  direction = "TB",
+  routedEdges,
   format,
 }: {
-  containerElement: HTMLElement | null;
   nodes: Node[];
   edges: ArchEdge[];
   repoName: string;
+  direction?: LayoutDirection;
+  routedEdges?: Map<string, RoutedEdgeGeometry>;
   format: ExportFormat;
 }): Promise<string> {
-  if (!containerElement) {
-    throw new Error("Visual Graph container is not ready for export.");
-  }
-
   const filename = sanitizeExportFilename(repoName, format);
+  const doc = buildArchitectureSvg({
+    nodes,
+    edges,
+    repoName,
+    direction,
+    routedEdges,
+  });
 
   if (format === "svg") {
-    const domEdges = collectDomEdgeGeometries(containerElement, edges);
-    const svgContent = buildArchitectureSvg({
-      nodes,
-      edges,
-      repoName,
-      domEdges,
-    });
-    const blob = new Blob([svgContent], {
-      type: "image/svg+xml;charset=utf-8",
-    });
+    const blob = new Blob([doc.svg], { type: "image/svg+xml;charset=utf-8" });
     triggerBlobDownload(blob, filename);
     return filename;
   }
 
-  const viewportElement = containerElement.querySelector(
-    ".react-flow__viewport"
-  ) as HTMLElement | null;
-
-  if (!viewportElement) {
-    throw new Error("React Flow viewport element could not be located.");
-  }
-
-  const box = computeExportViewportBox(nodes);
-  if (!box) {
-    throw new Error("Cannot export an empty architecture diagram.");
-  }
-
-  const pixelRatio = box.width > 2400 || box.height > 1800 ? 1.5 : 2;
-  const dataUrl = await toPng(viewportElement, {
-    backgroundColor: "#030712",
-    width: box.width,
-    height: box.height,
-    pixelRatio,
-    style: {
-      width: `${box.width}px`,
-      height: `${box.height}px`,
-      transform: `translate(${box.x}px, ${box.y}px) scale(${box.zoom})`,
-      transformOrigin: "0 0",
-    },
-  });
-
-  triggerBlobDownload(dataUrlToBlob(dataUrl), filename);
+  const pngBlob = await rasterizeSvgToPngBlob(doc.svg, doc.width, doc.height);
+  triggerBlobDownload(pngBlob, filename);
   return filename;
 }

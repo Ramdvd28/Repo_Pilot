@@ -21,13 +21,20 @@ if (!architectureModulePath || !layoutModulePath || !exportModulePath || !treeMo
 const {
   buildArchitectureTree,
   collectExpandableTreeIds,
+  dedupeDisplayTechnologies,
   filterArchitectureNodes,
+  formatArchNodeLabel,
   getNodeConnections,
   getSafeArchitectureFileUrl,
   resolveCategoryForNodeSelection,
   syncSelectionWithCategory,
 } = require(path.resolve(architectureModulePath));
-const { computeDagreLayout, selectClearLabelPoint } = require(path.resolve(layoutModulePath));
+const {
+  computeDagreLayout,
+  measureNodeCardSize,
+  routeArchitectureEdges,
+  selectClearLabelPoint,
+} = require(path.resolve(layoutModulePath));
 const {
   buildArchitectureSvg,
   computeExportViewportBox,
@@ -113,6 +120,10 @@ const SAMPLE_EDGES = [
 
 describe("architecture category filter synchronization", () => {
   it("preserves selection when still visible, otherwise selects first node in category", () => {
+    // Explicit null selection stays null (never auto-selects a node after clearing)
+    assert.equal(syncSelectionWithCategory(SAMPLE_NODES, "all", null), null);
+    assert.equal(syncSelectionWithCategory(SAMPLE_NODES, "backend", null), null);
+
     const kept = syncSelectionWithCategory(SAMPLE_NODES, "backend", SAMPLE_NODES[1]);
     assert.equal(kept?.id, "node-backend");
 
@@ -124,6 +135,21 @@ describe("architecture category filter synchronization", () => {
 
     assert.equal(filterArchitectureNodes(SAMPLE_NODES, "all").length, 4);
     assert.equal(filterArchitectureNodes(SAMPLE_NODES, "database").length, 1);
+  });
+
+  it("deduplicates equivalent Docker Compose DB technologies while keeping distinct techs", () => {
+    assert.deepEqual(
+      dedupeDisplayTechnologies(["MongoDB", "MongoDB (Docker Compose)", "Redis"]),
+      ["MongoDB", "Redis"]
+    );
+    assert.deepEqual(
+      dedupeDisplayTechnologies(["Express.js", "Node.js HTTP Server"]),
+      ["Express.js", "Node.js HTTP Server"]
+    );
+    assert.equal(
+      formatArchNodeLabel("Data Store (MongoDB, MongoDB (Docker Compose))"),
+      "Data Store (MongoDB)"
+    );
   });
 
   it("switches category filter to 'all' when inspecting a connected node outside active category", () => {
@@ -200,6 +226,65 @@ describe("Dagre layout & resilient graph edge handling", () => {
         chosen.x + chosen.rect.width / 2 <= blockingNode.x ||
         chosen.x - chosen.rect.width / 2 >= blockingNode.x + blockingNode.width
     );
+  });
+
+  it("dynamically sizes cards for unwrapped labels & technologies and detours around obstacle nodes", () => {
+    const richNode = {
+      id: "node-backend",
+      type: "customNode",
+      position: { x: 0, y: 0 },
+      data: {
+        label: "Backend / Server (Express.js, Node.js HTTP Server)",
+        category: "backend",
+        description: "Backend server",
+        technologies: ["Express.js", "Node.js HTTP Server"],
+        files: ["server.js"],
+      },
+    };
+    const meta = measureNodeCardSize(richNode);
+    assert.equal(meta.titleLines.join(" "), "Backend / Server (Express.js, Node.js HTTP Server)");
+    assert.ok(!meta.titleLines.some((l) => l.includes("…") || l.includes("...")));
+    assert.deepEqual(meta.technologies, ["Express.js", "Node.js HTTP Server"]);
+
+    // Verify obstacle-aware bypass around an intermediate blocking node directly in the path
+    const layoutNodes = [
+      {
+        id: "src",
+        type: "customNode",
+        position: { x: 200, y: 20 },
+        layoutWidth: 280,
+        layoutHeight: 114,
+        layoutMeta: meta,
+        data: richNode.data,
+      },
+      {
+        id: "blocker",
+        type: "customNode",
+        position: { x: 200, y: 240 },
+        layoutWidth: 280,
+        layoutHeight: 120,
+        layoutMeta: meta,
+        data: richNode.data,
+      },
+      {
+        id: "dst",
+        type: "customNode",
+        position: { x: 200, y: 460 },
+        layoutWidth: 280,
+        layoutHeight: 114,
+        layoutMeta: meta,
+        data: richNode.data,
+      },
+    ];
+    const routes = routeArchitectureEdges(
+      layoutNodes,
+      [{ id: "e-bypass", source: "src", target: "dst", label: "renders UI", relationship_type: "verified" }],
+      "TB"
+    );
+    const bypass = routes.get("e-bypass");
+    assert.ok(bypass !== undefined);
+    // Bypass route must include corridor points outside blocker x=[200..480]
+    assert.ok(bypass.points.some((pt) => pt.x < 200 || pt.x > 480));
   });
 });
 
@@ -291,8 +376,8 @@ describe("architecture diagram export helpers", () => {
     assert.equal(boundsWithExplicit.height, maxNodeBottom - minNodeTop);
 
     const box = computeExportViewportBox(rfNodesNoMeasured);
-    assert.ok(box.width >= boundsWithExplicit.width + 160);
-    assert.ok(box.height >= boundsWithExplicit.height + 160);
+    assert.ok(box.width >= boundsWithExplicit.width + 144);
+    assert.ok(box.height >= boundsWithExplicit.height + 144);
 
     // Fallback even when both measured and initialWidth are omitted
     const minimalNodes = layout.nodes.map((n) => ({
@@ -304,19 +389,21 @@ describe("architecture diagram export helpers", () => {
     assert.ok(fallbackBounds.width >= maxNodeRight - minNodeLeft);
     assert.ok(fallbackBounds.height >= (maxNodeBottom - minNodeTop) - 12);
 
-    // Compact pure-vector SVG generation includes all nodes and edges
-    const svg = buildArchitectureSvg({
+    // Compact pure-vector SVG generation includes complete unwrapped labels and full tech names
+    const doc = buildArchitectureSvg({
       nodes: rfNodesNoMeasured,
       edges: layout.edges,
       repoName: "OWASP/NodeGoat",
     });
-    assert.ok(svg.startsWith("<svg "));
-    assert.ok(!svg.includes("<foreignObject"));
-    assert.ok(svg.length < 50000);
-    assert.match(svg, /OWASP\/NodeGoat/);
-    assert.match(svg, /Data Store \(MongoDB\)/);
-    assert.match(svg, /Backend \/ Server/);
-    assert.match(svg, /Module: app\//);
-    assert.match(svg, /runs server/);
+    assert.ok(doc.svg.startsWith("<svg "));
+    assert.ok(!doc.svg.includes("<foreignObject"));
+    assert.ok(doc.svg.length < 50000);
+    assert.match(doc.svg, /OWASP\/NodeGoat/);
+    assert.match(doc.svg, /Data Store/);
+    assert.match(doc.svg, /\(MongoDB\)/);
+    assert.match(doc.svg, /Backend \/ Server/);
+    assert.match(doc.svg, /Express\.js/);
+    assert.match(doc.svg, /Module: app\//);
+    assert.match(doc.svg, /runs server/);
   });
 });
