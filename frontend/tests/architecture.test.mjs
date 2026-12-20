@@ -4,28 +4,44 @@ import { createRequire } from "node:module";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
-const architectureModulePath = process.env.ARCHITECTURE_MODULE_PATH;
+const React = require("react");
+const ReactDOMServer = require("react-dom/server");
 
-if (!architectureModulePath) {
+const architectureModulePath = process.env.ARCHITECTURE_MODULE_PATH;
+const layoutModulePath = process.env.ARCHITECTURE_LAYOUT_MODULE_PATH;
+const exportModulePath = process.env.ARCHITECTURE_EXPORT_MODULE_PATH;
+const treeModulePath = process.env.ARCHITECTURE_TREE_MODULE_PATH;
+
+if (!architectureModulePath || !layoutModulePath || !exportModulePath || !treeModulePath) {
   throw new Error(
-    "ARCHITECTURE_MODULE_PATH must be set (run tests via `npm test`)."
+    "Architecture test module paths must be set (run tests via `npm test`)."
   );
 }
 
 const {
+  buildArchitectureTree,
+  collectExpandableTreeIds,
   filterArchitectureNodes,
   getNodeConnections,
   getSafeArchitectureFileUrl,
   resolveCategoryForNodeSelection,
   syncSelectionWithCategory,
 } = require(path.resolve(architectureModulePath));
+const { computeDagreLayout, selectClearLabelPoint } = require(path.resolve(layoutModulePath));
+const {
+  buildArchitectureSvg,
+  computeExportViewportBox,
+  computeGraphBoundsFromNodes,
+  sanitizeExportFilename,
+} = require(path.resolve(exportModulePath));
+const { ArchitectureTreeView } = require(path.resolve(treeModulePath));
 
 const SAMPLE_NODES = [
   {
     id: "node-entry",
     type: "customNode",
     data: {
-      label: "NodeGoat Core Application",
+      label: "NodeGoat (Application)",
       category: "core",
       description: "Entry application",
       technologies: ["JavaScript", "Express.js"],
@@ -57,6 +73,18 @@ const SAMPLE_NODES = [
     },
     position: { x: 600, y: 380 },
   },
+  {
+    id: "node-mod-app",
+    type: "customNode",
+    data: {
+      label: "Module: app/",
+      category: "module",
+      description: "Application source directory",
+      technologies: ["JavaScript"],
+      files: ["app/routes/index.js"],
+    },
+    position: { x: 100, y: 530 },
+  },
 ];
 
 const SAMPLE_EDGES = [
@@ -65,51 +93,43 @@ const SAMPLE_EDGES = [
     source: "node-entry",
     target: "node-backend",
     label: "runs server",
+    relationship_type: "verified",
   },
   {
     id: "edge-node-backend-db",
     source: "node-backend",
     target: "node-db",
     label: "MongoDB",
+    relationship_type: "verified",
+  },
+  {
+    id: "edge-entry-app",
+    source: "node-entry",
+    target: "node-mod-app",
+    label: "5 files",
+    relationship_type: "verified",
   },
 ];
 
 describe("architecture category filter synchronization", () => {
   it("preserves selection when still visible, otherwise selects first node in category", () => {
-    const kept = syncSelectionWithCategory(
-      SAMPLE_NODES,
-      "backend",
-      SAMPLE_NODES[1]
-    );
+    const kept = syncSelectionWithCategory(SAMPLE_NODES, "backend", SAMPLE_NODES[1]);
     assert.equal(kept?.id, "node-backend");
 
-    const updated = syncSelectionWithCategory(
-      SAMPLE_NODES,
-      "database",
-      SAMPLE_NODES[0]
-    );
+    const updated = syncSelectionWithCategory(SAMPLE_NODES, "database", SAMPLE_NODES[0]);
     assert.equal(updated?.id, "node-db");
 
     const empty = syncSelectionWithCategory(SAMPLE_NODES, "ai", SAMPLE_NODES[0]);
     assert.equal(empty, null);
 
-    assert.equal(filterArchitectureNodes(SAMPLE_NODES, "all").length, 3);
+    assert.equal(filterArchitectureNodes(SAMPLE_NODES, "all").length, 4);
     assert.equal(filterArchitectureNodes(SAMPLE_NODES, "database").length, 1);
   });
 
   it("switches category filter to 'all' when inspecting a connected node outside active category", () => {
-    assert.equal(
-      resolveCategoryForNodeSelection(SAMPLE_NODES[2], "database"),
-      "database"
-    );
-    assert.equal(
-      resolveCategoryForNodeSelection(SAMPLE_NODES[2], "backend"),
-      "all"
-    );
-    assert.equal(
-      resolveCategoryForNodeSelection(SAMPLE_NODES[2], "all"),
-      "all"
-    );
+    assert.equal(resolveCategoryForNodeSelection(SAMPLE_NODES[2], "database"), "database");
+    assert.equal(resolveCategoryForNodeSelection(SAMPLE_NODES[2], "backend"), "all");
+    assert.equal(resolveCategoryForNodeSelection(SAMPLE_NODES[2], "all"), "all");
   });
 });
 
@@ -136,9 +156,167 @@ describe("architecture connections & safe file deep linking", () => {
     );
     assert.equal(getSafeArchitectureFileUrl("repo-1", "../secrets.env"), null);
     assert.equal(getSafeArchitectureFileUrl("repo-1", "/etc/passwd"), null);
-    assert.equal(
-      getSafeArchitectureFileUrl("repo-1", "https://evil.com/file.js"),
-      null
+    assert.equal(getSafeArchitectureFileUrl("repo-1", "https://evil.com/file.js"), null);
+  });
+});
+
+describe("Dagre layout & resilient graph edge handling", () => {
+  it("computes finite coordinates in TB and LR layouts and filters broken/cyclic edges safely", () => {
+    const cyclicAndInvalidEdges = [
+      ...SAMPLE_EDGES,
+      { id: "edge-cycle", source: "node-db", target: "node-entry", label: "cycle" },
+      { id: "edge-self", source: "node-db", target: "node-db", label: "self" },
+      { id: "edge-dangling", source: "node-backend", target: "node-missing", label: "dangling" },
+    ];
+
+    const tb = computeDagreLayout(SAMPLE_NODES, cyclicAndInvalidEdges, "TB");
+    assert.equal(tb.nodes.length, 4);
+    assert.equal(tb.edges.length, 4); // self & dangling excluded safely
+    for (const node of tb.nodes) {
+      assert.ok(Number.isFinite(node.position.x));
+      assert.ok(Number.isFinite(node.position.y));
+    }
+
+    const lr = computeDagreLayout(SAMPLE_NODES, cyclicAndInvalidEdges, "LR");
+    assert.equal(lr.nodes.length, 4);
+
+    const empty = computeDagreLayout([], SAMPLE_EDGES, "TB");
+    assert.deepEqual(empty, { nodes: [], edges: [] });
+  });
+
+  it("relocates edge labels away from intersecting node rectangles", () => {
+    const blockingNode = { x: 420, y: 270, width: 260, height: 124 };
+    const chosen = selectClearLabelPoint(
+      (t) => ({ x: 300 + 400 * t, y: 150 + 360 * t }),
+      "renders UI",
+      [blockingNode],
+      []
     );
+    assert.ok(chosen !== null);
+    // Midpoint (500, 330) lies inside blockingNode; chosen must move clear of it
+    assert.ok(
+      chosen.y + chosen.rect.height / 2 <= blockingNode.y ||
+        chosen.y - chosen.rect.height / 2 >= blockingNode.y + blockingNode.height ||
+        chosen.x + chosen.rect.width / 2 <= blockingNode.x ||
+        chosen.x - chosen.rect.width / 2 >= blockingNode.x + blockingNode.width
+    );
+  });
+});
+
+describe("deterministic Tree View & SSR component rendering", () => {
+  it("builds groups without duplicating nodes across multi-parent or cyclic edges", () => {
+    const multiParentEdges = [
+      ...SAMPLE_EDGES,
+      { id: "edge-mod-db", source: "node-mod-app", target: "node-db", label: "queries" },
+      { id: "edge-db-back", source: "node-db", target: "node-backend", label: "cycle" },
+    ];
+
+    const groups = buildArchitectureTree(SAMPLE_NODES, SAMPLE_NODES, multiParentEdges);
+    assert.deepEqual(
+      groups.map((g) => g.id),
+      ["group-core", "group-layers", "group-modules"]
+    );
+
+    const expandableIds = collectExpandableTreeIds(groups);
+    // 3 groups + 4 unique nodes = 7
+    assert.equal(expandableIds.length, 7);
+
+    assert.deepEqual(buildArchitectureTree([], SAMPLE_NODES, SAMPLE_EDGES), []);
+  });
+
+  it("renders ArchitectureTreeView with Expand All / Collapse All and shared selection state", () => {
+    const html = ReactDOMServer.renderToStaticMarkup(
+      React.createElement(ArchitectureTreeView, {
+        visibleNodes: SAMPLE_NODES,
+        allNodes: SAMPLE_NODES,
+        edges: SAMPLE_EDGES,
+        selectedNodeId: "node-backend",
+        onSelectNode: () => {},
+      })
+    );
+
+    assert.match(html, /Expand All/);
+    assert.match(html, /Collapse All/);
+    assert.match(html, /Core Application/);
+    assert.match(html, /Evidenced Architecture Layers/);
+    assert.match(html, /Production Modules/);
+    assert.match(html, /Inspecting/);
+    assert.match(html, /Express\.js/);
+  });
+});
+
+describe("architecture diagram export helpers", () => {
+  it("sanitizes filenames and computes bounded export viewports cleanly", () => {
+    assert.equal(sanitizeExportFilename("OWASP/NodeGoat", "png"), "owasp-nodegoat-architecture.png");
+    assert.equal(sanitizeExportFilename("  FastAPI  ", "svg"), "fastapi-architecture.svg");
+    assert.equal(sanitizeExportFilename("///", "png"), "repository-architecture.png");
+
+    const empty = computeExportViewportBox([]);
+    assert.equal(empty, null);
+
+    // Explicit measured dimensions case
+    const rfNodes = SAMPLE_NODES.map((n) => ({
+      ...n,
+      width: 260,
+      height: 120,
+      measured: { width: 260, height: 120 },
+    }));
+    const box = computeExportViewportBox(rfNodes);
+    assert.ok(box !== null);
+    assert.ok(box.width >= 880);
+    assert.ok(box.height >= 540);
+    assert.ok(Number.isFinite(box.zoom));
+  });
+
+  it("includes explicit/fallback node dimensions when measured dims are absent (prevents cropping)", () => {
+    // Spread 7 nodes across a realistic Dagre grid without React Flow `measured` property
+    const layout = computeDagreLayout(SAMPLE_NODES, SAMPLE_EDGES, "TB");
+    const rfNodesNoMeasured = layout.nodes.map((n) => ({
+      id: n.id,
+      position: n.position,
+      initialWidth: n.layoutWidth,
+      initialHeight: n.layoutHeight,
+      data: { archNode: n },
+    }));
+
+    const boundsWithExplicit = computeGraphBoundsFromNodes(rfNodesNoMeasured);
+    const maxNodeRight = Math.max(...layout.nodes.map((n) => n.position.x + n.layoutWidth));
+    const minNodeLeft = Math.min(...layout.nodes.map((n) => n.position.x));
+    const maxNodeBottom = Math.max(...layout.nodes.map((n) => n.position.y + n.layoutHeight));
+    const minNodeTop = Math.min(...layout.nodes.map((n) => n.position.y));
+
+    assert.equal(boundsWithExplicit.x, minNodeLeft);
+    assert.equal(boundsWithExplicit.y, minNodeTop);
+    assert.equal(boundsWithExplicit.width, maxNodeRight - minNodeLeft);
+    assert.equal(boundsWithExplicit.height, maxNodeBottom - minNodeTop);
+
+    const box = computeExportViewportBox(rfNodesNoMeasured);
+    assert.ok(box.width >= boundsWithExplicit.width + 160);
+    assert.ok(box.height >= boundsWithExplicit.height + 160);
+
+    // Fallback even when both measured and initialWidth are omitted
+    const minimalNodes = layout.nodes.map((n) => ({
+      id: n.id,
+      position: n.position,
+      data: { archNode: n },
+    }));
+    const fallbackBounds = computeGraphBoundsFromNodes(minimalNodes);
+    assert.ok(fallbackBounds.width >= maxNodeRight - minNodeLeft);
+    assert.ok(fallbackBounds.height >= (maxNodeBottom - minNodeTop) - 12);
+
+    // Compact pure-vector SVG generation includes all nodes and edges
+    const svg = buildArchitectureSvg({
+      nodes: rfNodesNoMeasured,
+      edges: layout.edges,
+      repoName: "OWASP/NodeGoat",
+    });
+    assert.ok(svg.startsWith("<svg "));
+    assert.ok(!svg.includes("<foreignObject"));
+    assert.ok(svg.length < 50000);
+    assert.match(svg, /OWASP\/NodeGoat/);
+    assert.match(svg, /Data Store \(MongoDB\)/);
+    assert.match(svg, /Backend \/ Server/);
+    assert.match(svg, /Module: app\//);
+    assert.match(svg, /runs server/);
   });
 });

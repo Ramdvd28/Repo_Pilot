@@ -4,10 +4,24 @@ import { buildFileCitationUrl } from "./citations";
 export interface NodeConnection {
   edgeId: string;
   label: string;
+  relationshipType?: string | null;
   node: ArchNode;
 }
 
 export interface NodeConnections {
+  incoming: NodeConnection[];
+  outgoing: NodeConnection[];
+}
+
+export interface ArchitectureTreeGroup {
+  id: string;
+  title: string;
+  subtitle: string;
+  items: ArchitectureTreeItem[];
+}
+
+export interface ArchitectureTreeItem {
+  node: ArchNode;
   incoming: NodeConnection[];
   outgoing: NodeConnection[];
 }
@@ -74,6 +88,7 @@ export function getNodeConnections(
         incoming.push({
           edgeId: edge.id,
           label: relationLabel,
+          relationshipType: edge.relationship_type,
           node: sourceNode,
         });
       }
@@ -84,6 +99,7 @@ export function getNodeConnections(
         outgoing.push({
           edgeId: edge.id,
           label: relationLabel,
+          relationshipType: edge.relationship_type,
           node: targetNode,
         });
       }
@@ -102,4 +118,102 @@ export function getSafeArchitectureFileUrl(
   filePath: string
 ): string | null {
   return buildFileCitationUrl(repoId, filePath);
+}
+
+/**
+ * Builds a deterministic, cycle-safe structural hierarchy for Tree View.
+ * Clearly separates structural groups (Core, Architectural Layers, Code Modules)
+ * from runtime/dependency edges without fabricating parent-child relationships.
+ */
+export function buildArchitectureTree(
+  visibleNodes: ArchNode[],
+  allNodes: ArchNode[],
+  allEdges: ArchEdge[]
+): ArchitectureTreeGroup[] {
+  if (visibleNodes.length === 0) return [];
+
+  const seenNodeIds = new Set<string>();
+  const toItem = (node: ArchNode): ArchitectureTreeItem | null => {
+    if (seenNodeIds.has(node.id)) return null;
+    seenNodeIds.add(node.id);
+    const conns = getNodeConnections(node.id, allNodes, allEdges);
+    return {
+      node,
+      incoming: conns.incoming,
+      outgoing: conns.outgoing,
+    };
+  };
+
+  const groupsSpec: Array<{
+    id: string;
+    title: string;
+    subtitle: string;
+    categories: Set<string>;
+  }> = [
+    {
+      id: "group-core",
+      title: "Core Application",
+      subtitle: "Repository entry & primary runtime metadata",
+      categories: new Set(["core"]),
+    },
+    {
+      id: "group-layers",
+      title: "Evidenced Architecture Layers",
+      subtitle: "Frontend, backend, persistence, AI, and external integrations",
+      categories: new Set(["frontend", "backend", "database", "ai", "external"]),
+    },
+    {
+      id: "group-modules",
+      title: "Production Modules",
+      subtitle: "Top-level production source directories",
+      categories: new Set(["module"]),
+    },
+  ];
+
+  const groups: ArchitectureTreeGroup[] = [];
+  for (const spec of groupsSpec) {
+    const items: ArchitectureTreeItem[] = [];
+    for (const node of visibleNodes) {
+      if (spec.categories.has(node.data.category)) {
+        const item = toItem(node);
+        if (item) items.push(item);
+      }
+    }
+    if (items.length > 0) {
+      groups.push({
+        id: spec.id,
+        title: spec.title,
+        subtitle: spec.subtitle,
+        items,
+      });
+    }
+  }
+
+  // Fallback group for any unexpected future category so nodes are never silently dropped
+  const ungrouped: ArchitectureTreeItem[] = [];
+  for (const node of visibleNodes) {
+    const item = toItem(node);
+    if (item) ungrouped.push(item);
+  }
+  if (ungrouped.length > 0) {
+    groups.push({
+      id: "group-other",
+      title: "Additional Components",
+      subtitle: "Other detected architectural nodes",
+      items: ungrouped,
+    });
+  }
+
+  return groups;
+}
+
+export function collectExpandableTreeIds(groups: ArchitectureTreeGroup[]): string[] {
+  const ids: string[] = [];
+  for (const group of groups) {
+    ids.push(group.id);
+    for (const item of group.items) {
+      ids.push(item.node.id);
+    }
+  }
+  return ids;
 }

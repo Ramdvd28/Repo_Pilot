@@ -10,7 +10,8 @@ from app.services.clone_service import CloneService
 from app.services.repo_service import RepositoryService
 
 ARCH_GRAPH_ANALYSIS_TYPE = "architecture_graph"
-ARCH_GRAPH_VERSION = 2
+ARCH_GRAPH_VERSION = 3
+SUPPORTED_CACHED_VERSIONS = {2, 3}
 
 
 class ArchitectureService:
@@ -35,20 +36,48 @@ class ArchitectureService:
             return []
 
         chunks_res = await self.db.execute(
-            select(CodeChunk.file_path, CodeChunk.content)
+            select(
+                CodeChunk.file_path,
+                CodeChunk.start_line,
+                CodeChunk.end_line,
+                CodeChunk.content,
+            )
             .where(CodeChunk.repository_id == repo_id)
-            .order_by(CodeChunk.file_path.asc(), CodeChunk.start_line.asc())
+            .order_by(
+                CodeChunk.file_path.asc(),
+                CodeChunk.start_line.asc(),
+                CodeChunk.end_line.asc(),
+            )
         )
-        content_by_path: Dict[str, List[str]] = {}
-        for file_path, chunk_content in chunks_res.all():
+        chunks_by_path: Dict[str, List[tuple]] = {}
+        for file_path, start_line, end_line, chunk_content in chunks_res.all():
             if chunk_content:
-                content_by_path.setdefault(file_path, []).append(chunk_content)
+                chunks_by_path.setdefault(file_path, []).append(
+                    (start_line, end_line, chunk_content)
+                )
+
+        def _reconstruct_chunks(entries: List[tuple]) -> str:
+            reconstructed_lines: List[str] = []
+            last_end = 0
+            for start_line, end_line, chunk_content in entries:
+                lines = chunk_content.splitlines()
+                if not lines:
+                    continue
+                if isinstance(start_line, int) and start_line >= 1:
+                    if start_line <= last_end:
+                        overlap = last_end - start_line + 1
+                        lines = lines[overlap:]
+                    inferred_end = end_line if isinstance(end_line, int) else (start_line + len(chunk_content.splitlines()) - 1)
+                    if inferred_end > last_end:
+                        last_end = inferred_end
+                reconstructed_lines.extend(lines)
+            return "\n".join(reconstructed_lines)
 
         return [
             {
                 "file_path": rf.file_path,
                 "language": rf.language,
-                "content": "\n".join(content_by_path.get(rf.file_path, [])),
+                "content": _reconstruct_chunks(chunks_by_path.get(rf.file_path, [])),
             }
             for rf in repo_files
         ]
@@ -68,13 +97,16 @@ class ArchitectureService:
 
         payload = cached.report_json
         if (
-            payload.get("version") == ARCH_GRAPH_VERSION
+            payload.get("version") in SUPPORTED_CACHED_VERSIONS
             and isinstance(payload.get("nodes"), list)
             and isinstance(payload.get("edges"), list)
             and "repository_name" in payload
         ):
             return {
                 "repository_name": payload["repository_name"],
+                "repository_type": payload.get("repository_type", "unknown"),
+                "entrypoint": payload.get("entrypoint"),
+                "analysis_version": payload.get("version", 2),
                 "total_nodes": payload.get("total_nodes", len(payload["nodes"])),
                 "total_edges": payload.get("total_edges", len(payload["edges"])),
                 "nodes": payload["nodes"],

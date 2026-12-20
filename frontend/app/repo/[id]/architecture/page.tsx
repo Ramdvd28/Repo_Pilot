@@ -22,10 +22,14 @@ import {
   FileCode,
   ExternalLink,
   CheckCircle2,
+  GitFork,
+  LayoutGrid,
 } from "lucide-react";
 import { api, ApiError } from "@/services/api";
 import { Repository, ArchitectureGraphResponse, ArchNode } from "@/types/repo";
 import { RepoNotFound } from "@/components/RepoNotFound";
+import { ArchitectureVisualGraph } from "@/components/ArchitectureVisualGraph";
+import { ArchitectureTreeView } from "@/components/ArchitectureTreeView";
 import {
   filterArchitectureNodes,
   getNodeConnections,
@@ -33,6 +37,27 @@ import {
   resolveCategoryForNodeSelection,
   syncSelectionWithCategory,
 } from "@/lib/architecture";
+
+type ArchitectureViewMode = "visual" | "tree" | "cards";
+
+const REPO_TYPE_LABELS: Record<string, string> = {
+  application: "Application",
+  library: "Library / Framework",
+  monorepo: "Monorepo",
+  cli: "CLI / Tool",
+  mixed: "Mixed Library & App",
+  unknown: "Repository",
+};
+
+const PROVENANCE_LABELS: Record<string, string> = {
+  production_source: "Production Source",
+  production_dependency: "Production Dependency",
+  configuration: "Configuration",
+  optional_dependency: "Optional Dependency",
+  tests_fixtures: "Tests / Fixtures",
+  documentation_examples: "Docs / Examples",
+  dev_dependency: "Dev Dependency",
+};
 
 export default function ArchitectureVisualizationPage() {
   const params = useParams();
@@ -43,10 +68,34 @@ export default function ArchitectureVisualizationPage() {
   const [graph, setGraph] = useState<ArchitectureGraphResponse | null>(null);
   const [selectedNode, setSelectedNode] = useState<ArchNode | null>(null);
   const [activeCategory, setActiveCategory] = useState<string>("all");
+  const [viewMode, setViewMode] = useState<ArchitectureViewMode>("visual");
 
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!repoId || typeof window === "undefined") return;
+    try {
+      const saved = window.sessionStorage.getItem(`repopilot_arch_view_${repoId}`);
+      if (saved === "visual" || saved === "tree" || saved === "cards") {
+        setViewMode(saved);
+      }
+    } catch {
+      // Ignore storage access errors in restricted browsing contexts
+    }
+  }, [repoId]);
+
+  const handleViewChange = (mode: ArchitectureViewMode) => {
+    setViewMode(mode);
+    if (typeof window !== "undefined" && repoId) {
+      try {
+        window.sessionStorage.setItem(`repopilot_arch_view_${repoId}`, mode);
+      } catch {
+        // Ignore storage write errors
+      }
+    }
+  };
 
   const loadGraph = async () => {
     try {
@@ -190,14 +239,24 @@ export default function ArchitectureVisualizationPage() {
           >
             <ArrowLeft className="w-4 h-4" />
           </Link>
-          <div>
+          <div className="space-y-1.5">
             <h1 className="text-lg font-bold text-white flex items-center gap-2">
               <Network className="w-5 h-5 text-cyan-400" />
               <span>{repo?.owner} / {repo?.name} — System Architecture Map</span>
             </h1>
             <p className="text-xs text-gray-400">
-              Repository-specific component topology, detected dependencies, modules, and verified architectural relations
+              Evidence-backed architecture topology, provenance classification, and interactive module exploration
             </p>
+            {graph && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
+                <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-medium">
+                  Type: {REPO_TYPE_LABELS[graph.repository_type || "unknown"] || graph.repository_type}
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-gray-800/90 text-gray-300 border border-border font-mono">
+                  Entrypoint: {graph.entrypoint || "Not confidently identified"}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -222,28 +281,97 @@ export default function ArchitectureVisualizationPage() {
 
       {error && <p className="text-xs text-rose-400 pl-2">{error}</p>}
 
-      {/* Category Filter Bar */}
-      <div className="flex items-center gap-2 border-b border-border pb-3 overflow-x-auto">
-        {visibleCategoryTabs.map((tab) => (
+      {/* View Switcher & Category Filter Bar */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-border pb-3">
+        <div
+          className="inline-flex items-center gap-1 p-1 rounded-xl bg-gray-900/90 border border-border self-start"
+          role="tablist"
+          aria-label="Architecture view mode"
+        >
           <button
             type="button"
-            key={tab.id}
-            onClick={() => handleCategoryChange(tab.id)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
-              activeCategory === tab.id
-                ? "bg-cyan-600 text-white shadow-lg shadow-cyan-600/20"
-                : "bg-surface text-gray-400 hover:text-white border border-border"
+            role="tab"
+            aria-selected={viewMode === "visual"}
+            onClick={() => handleViewChange("visual")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+              viewMode === "visual"
+                ? "bg-cyan-600 text-white shadow-md shadow-cyan-600/20"
+                : "text-gray-400 hover:text-white"
             }`}
           >
-            {tab.label}
+            <Network className="w-3.5 h-3.5" />
+            <span>Visual Graph</span>
           </button>
-        ))}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "tree"}
+            onClick={() => handleViewChange("tree")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+              viewMode === "tree"
+                ? "bg-cyan-600 text-white shadow-md shadow-cyan-600/20"
+                : "text-gray-400 hover:text-white"
+            }`}
+          >
+            <GitFork className="w-3.5 h-3.5" />
+            <span>Tree View</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "cards"}
+            onClick={() => handleViewChange("cards")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+              viewMode === "cards"
+                ? "bg-cyan-600 text-white shadow-md shadow-cyan-600/20"
+                : "text-gray-400 hover:text-white"
+            }`}
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            <span>Component Cards</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 overflow-x-auto">
+          {visibleCategoryTabs.map((tab) => (
+            <button
+              type="button"
+              key={tab.id}
+              onClick={() => handleCategoryChange(tab.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
+                activeCategory === tab.id
+                  ? "bg-cyan-600 text-white shadow-lg shadow-cyan-600/20"
+                  : "bg-surface text-gray-400 hover:text-white border border-border"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      {/* Interactive Visual Graph Canvas Grid */}
+      {/* Main Architecture Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Component Canvas Cards Grid */}
-        <div className="lg:col-span-2 bg-gray-950/90 border border-border/80 rounded-2xl p-6 min-h-[500px] space-y-6 relative overflow-hidden shadow-2xl">
+        {/* Active View Column */}
+        <div className="lg:col-span-2">
+          {viewMode === "visual" ? (
+            <ArchitectureVisualGraph
+              nodes={filteredNodes}
+              edges={graph?.edges || []}
+              selectedNodeId={selectedNode?.id ?? null}
+              repoName={repo.name}
+              onSelectNode={(node) => handleInspectNode(node, true)}
+            />
+          ) : viewMode === "tree" ? (
+            <ArchitectureTreeView
+              visibleNodes={filteredNodes}
+              allNodes={graph?.nodes || []}
+              edges={graph?.edges || []}
+              selectedNodeId={selectedNode?.id ?? null}
+              onSelectNode={(node) => handleInspectNode(node, true)}
+            />
+          ) : (
+            <div className="bg-gray-950/90 border border-border/80 rounded-2xl p-6 min-h-[500px] space-y-6 relative overflow-hidden shadow-2xl">
           <div className="flex items-center justify-between border-b border-border/40 pb-3">
             <span className="text-xs font-mono uppercase tracking-wider text-cyan-400 flex items-center gap-2">
               <Layers className="w-4 h-4" /> Dynamic Component Nodes ({filteredNodes.length})
@@ -333,6 +461,8 @@ export default function ArchitectureVisualizationPage() {
             </div>
           </div>
         </div>
+          )}
+        </div>
 
         {/* Node Inspector Side Panel */}
         <div
@@ -372,6 +502,22 @@ export default function ArchitectureVisualizationPage() {
                   <span>Category</span>
                   <span className="font-semibold text-cyan-300 uppercase">{selectedNode.data.category}</span>
                 </div>
+                {selectedNode.data.confidence && (
+                  <div className="flex justify-between py-2 border-b border-border/50 text-gray-400">
+                    <span>Confidence</span>
+                    <span className="font-semibold text-emerald-300 uppercase">
+                      {selectedNode.data.confidence}
+                    </span>
+                  </div>
+                )}
+                {selectedNode.data.provenance && (
+                  <div className="flex justify-between py-2 border-b border-border/50 text-gray-400">
+                    <span>Primary Evidence</span>
+                    <span className="font-mono text-gray-200">
+                      {PROVENANCE_LABELS[selectedNode.data.provenance] || selectedNode.data.provenance}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Detected Technologies */}

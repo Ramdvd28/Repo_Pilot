@@ -54,6 +54,7 @@ frontend/.env.production.local
 Thumbs.db
 
 # Storage / Temp cloned repos
+storage/
 backend/storage/
 backend/cloned_repos/
 *.sqlite

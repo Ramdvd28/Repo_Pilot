@@ -10,8 +10,11 @@
     "test": "node tests/run.mjs"
   },
   "dependencies": {
+    "@dagrejs/dagre": "^3.1.5",
     "@monaco-editor/react": "^4.7.0",
+    "@xyflow/react": "^13.1.0",
     "clsx": "^2.1.0",
+    "html-to-image": "^1.11.13",
     "katex": "^0.16.47",
     "lucide-react": "^0.354.0",
     "mermaid": "^11.17.2",

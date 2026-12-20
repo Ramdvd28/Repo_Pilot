@@ -16,6 +16,9 @@ class NodeDataSchema(BaseModel):
     icon: Optional[str] = "Layers"
     technologies: List[str] = Field(default_factory=list)
     files: List[str] = Field(default_factory=list)
+    confidence: Optional[str] = None
+    provenance: Optional[str] = None
+    evidence_origins: List[str] = Field(default_factory=list)
 
 
 class NodePositionSchema(BaseModel):
@@ -35,10 +38,14 @@ class EdgeSchema(BaseModel):
     source: str
     target: str
     label: Optional[str] = None
+    relationship_type: Optional[str] = None
 
 
 class ArchitectureGraphResponse(BaseModel):
     repository_name: str
+    repository_type: str = "unknown"
+    entrypoint: Optional[str] = None
+    analysis_version: int = 3
     total_nodes: int
     total_edges: int
     nodes: List[NodeSchema]

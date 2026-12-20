@@ -123,3 +123,18 @@ body {
   border-left: 3px solid #22d3ee !important;
   margin-left: 2px;
 }
+
+/* React Flow dark theme polish */
+.react-flow__controls-button {
+  background-color: #0f172a !important;
+  border-bottom-color: #1e293b !important;
+  color: #cbd5e1 !important;
+}
+.react-flow__controls-button:hover {
+  background-color: #1e293b !important;
+  color: #22d3ee !important;
+}
+.react-flow__attribution {
+  background: rgba(15, 23, 42, 0.7) !important;
+  color: #64748b !important;
+}

@@ -206,6 +206,9 @@ export interface ArchNodeData {
   icon?: string;
   technologies?: string[];
   files?: string[];
+  confidence?: string | null;
+  provenance?: string | null;
+  evidence_origins?: string[];
 }
 
 export interface ArchNode {
@@ -220,10 +223,14 @@ export interface ArchEdge {
   source: string;
   target: string;
   label?: string;
+  relationship_type?: string | null;
 }
 
 export interface ArchitectureGraphResponse {
   repository_name: string;
+  repository_type?: string;
+  entrypoint?: string | null;
+  analysis_version?: number;
   total_nodes: number;
   total_edges: number;
   nodes: ArchNode[];

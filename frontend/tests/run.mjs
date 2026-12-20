@@ -22,6 +22,9 @@ try {
       tscBin,
       path.join(frontendRoot, "lib", "citations.ts"),
       path.join(frontendRoot, "lib", "architecture.ts"),
+      path.join(frontendRoot, "lib", "architectureLayout.ts"),
+      path.join(frontendRoot, "lib", "architectureExport.ts"),
+      path.join(frontendRoot, "components", "ArchitectureTreeView.tsx"),
       path.join(frontendRoot, "components", "MarkdownRenderer.tsx"),
       path.join(frontendRoot, "components", "SecurityFindingCard.tsx"),
       "--rootDir",
@@ -52,6 +55,21 @@ try {
 
   const compiledCitations = path.join(tmpOutDir, "lib", "citations.js");
   const compiledArchitecture = path.join(tmpOutDir, "lib", "architecture.js");
+  const compiledArchitectureLayout = path.join(
+    tmpOutDir,
+    "lib",
+    "architectureLayout.js"
+  );
+  const compiledArchitectureExport = path.join(
+    tmpOutDir,
+    "lib",
+    "architectureExport.js"
+  );
+  const compiledArchitectureTree = path.join(
+    tmpOutDir,
+    "components",
+    "ArchitectureTreeView.js"
+  );
   const compiledMarkdownRenderer = path.join(
     tmpOutDir,
     "components",
@@ -77,6 +95,9 @@ try {
         NODE_PATH: path.join(frontendRoot, "node_modules"),
         CITATIONS_MODULE_PATH: compiledCitations,
         ARCHITECTURE_MODULE_PATH: compiledArchitecture,
+        ARCHITECTURE_LAYOUT_MODULE_PATH: compiledArchitectureLayout,
+        ARCHITECTURE_EXPORT_MODULE_PATH: compiledArchitectureExport,
+        ARCHITECTURE_TREE_MODULE_PATH: compiledArchitectureTree,
         MARKDOWN_RENDERER_MODULE_PATH: compiledMarkdownRenderer,
         SECURITY_CARD_MODULE_PATH: compiledSecurityCard,
       },

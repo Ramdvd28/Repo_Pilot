@@ -430,3 +430,441 @@ async def test_cached_legacy_graph_without_metadata_remains_compatible(
     assert data["total_nodes"] == 1
     assert data["nodes"][0]["data"]["technologies"] == []
     assert data["nodes"][0]["data"]["files"] == []
+
+
+def test_python_library_provenance_ignores_docs_tests_and_dev_deps(tmp_path):
+    """
+    Reproduces a FastAPI-like Python framework repository:
+    - production deps: starlette, pydantic
+    - optional/dev deps: jinja2, flask, sqlalchemy, httpx, pytest
+    - docs_src/app_testing/app_a/main.py & tests/ importing Flask/SQLAlchemy/httpx
+    - non-code files: README.md, docs/style.css, notes.txt
+    """
+    repo_dir = tmp_path / "fastapi-like"
+    (repo_dir / "fastapi").mkdir(parents=True)
+    (repo_dir / "docs_src" / "app_testing" / "app_a").mkdir(parents=True)
+    (repo_dir / "tests").mkdir(parents=True)
+    (repo_dir / "docs").mkdir(parents=True)
+
+    (repo_dir / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["pdm-backend"]\n\n'
+        '[project]\nname = "sample-framework"\n'
+        'dependencies = [\n  "starlette>=0.37.0",\n  "pydantic>=2.0.0",\n]\n\n'
+        '[project.optional-dependencies]\n'
+        'standard = ["jinja2>=3.1", "httpx>=0.27"]\n'
+        'dev = ["pytest>=8.0", "flask>=3.0", "sqlalchemy>=2.0"]\n'
+    )
+    (repo_dir / "fastapi" / "__init__.py").write_text(
+        "from .applications import FastAPI as FastAPI\n"
+    )
+    (repo_dir / "fastapi" / "applications.py").write_text(
+        "from starlette.applications import Starlette\n"
+        "class FastAPI(Starlette):\n    pass\n"
+    )
+    (repo_dir / "docs_src" / "app_testing" / "app_a" / "main.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n"
+    )
+    (repo_dir / "tests" / "test_app.py").write_text(
+        "import httpx\nimport sqlalchemy\ndef test_ok(): pass\n"
+    )
+    (repo_dir / "README.md").write_text("# Sample Framework\n")
+    (repo_dir / "docs" / "custom.css").write_text("body { color: white; }\n")
+    (repo_dir / "notes.txt").write_text("release notes\n")
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "fastapi")
+
+    assert res["repository_type"] == "library"
+    assert res["entrypoint"] == "fastapi/__init__.py (package)"
+
+    serialized = json.dumps(res).lower()
+    for false_tech in ("flask", "jinja2", "sqlalchemy", "httpx", "github rest api", "docs_src"):
+        assert false_tech not in serialized, f"Secondary evidence '{false_tech}' leaked into graph"
+
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+    core_techs = node_by_id["node-entry"]["data"]["technologies"]
+    assert "Python" in core_techs
+    for non_lang in ("Markdown", "CSS", "Plain Text"):
+        assert non_lang not in core_techs
+
+    assert "node-backend" in node_by_id
+    assert "Starlette" in node_by_id["node-backend"]["data"]["technologies"]
+    assert "node-frontend" not in node_by_id
+    assert "node-db" not in node_by_id
+    assert "node-external" not in node_by_id
+    assert "node-mod-docs_src" not in node_by_id
+    assert "node-mod-tests" not in node_by_id
+    assert "node-mod-fastapi" in node_by_id
+
+
+def test_python_application_entrypoint_and_runtime_edges(tmp_path):
+    repo_dir = tmp_path / "py-app"
+    (repo_dir / "app").mkdir(parents=True)
+    (repo_dir / "requirements.txt").write_text("fastapi==0.111.0\nsqlalchemy==2.0.0\nasyncpg==0.29.0\n")
+    (repo_dir / "Dockerfile").write_text("FROM python:3.11\nCMD [\"uvicorn\", \"app.main:app\"]\n")
+    (repo_dir / "app" / "main.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from sqlalchemy.ext.asyncio import AsyncSession\n"
+        "app = FastAPI()\n"
+    )
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "py-app")
+
+    assert res["repository_type"] == "application"
+    assert res["entrypoint"] == "app/main.py"
+    node_ids = {n["id"] for n in res["nodes"]}
+    assert {"node-entry", "node-backend", "node-db", "node-mod-app"}.issubset(node_ids)
+    db_edge = next(e for e in res["edges"] if e["target"] == "node-db")
+    assert db_edge["relationship_type"] == "verified"
+
+
+def test_frontend_only_project_architecture(tmp_path):
+    repo_dir = tmp_path / "ui-only"
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "ui-only",
+                "dependencies": {"react": "^18.2.0", "react-dom": "^18.2.0"},
+                "devDependencies": {"vite": "^5.0.0", "vitest": "^1.0.0"},
+            }
+        )
+    )
+    (repo_dir / "src" / "App.tsx").write_text("import React from 'react'; export function App() { return null; }\n")
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "ui-only")
+
+    assert res["repository_type"] == "application"
+    node_ids = {n["id"] for n in res["nodes"]}
+    assert "node-frontend" in node_ids
+    assert "node-backend" not in node_ids
+    assert "node-db" not in node_ids
+    assert "node-ai" not in node_ids
+    assert "node-external" not in node_ids
+
+
+def test_monorepo_structure_detection(tmp_path):
+    repo_dir = tmp_path / "mono"
+    (repo_dir / "apps" / "web" / "src").mkdir(parents=True)
+    (repo_dir / "apps" / "api").mkdir(parents=True)
+
+    (repo_dir / "package.json").write_text(
+        json.dumps({"name": "mono", "workspaces": ["apps/*", "packages/*"]})
+    )
+    (repo_dir / "apps" / "web" / "package.json").write_text(
+        json.dumps({"name": "web", "dependencies": {"next": "^14.0.0", "react": "^18.2.0"}})
+    )
+    (repo_dir / "apps" / "web" / "src" / "page.tsx").write_text("export default function Page() { return null; }\n")
+    (repo_dir / "apps" / "api" / "requirements.txt").write_text("fastapi==0.111.0\n")
+    (repo_dir / "apps" / "api" / "server.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "mono")
+
+    assert res["repository_type"] == "monorepo"
+    node_ids = {n["id"] for n in res["nodes"]}
+    assert {"node-entry", "node-frontend", "node-backend", "node-mod-apps"}.issubset(node_ids)
+
+
+def test_no_recognizable_architecture_returns_honest_unknown(tmp_path):
+    repo_dir = tmp_path / "docs-only"
+    repo_dir.mkdir()
+    (repo_dir / "README.md").write_text("# Just Notes\n")
+    (repo_dir / "notes.txt").write_text("Plain text only\n")
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "docs-only")
+
+    assert res["repository_type"] == "unknown"
+    assert res["entrypoint"] == "Not confidently identified"
+    assert res["total_nodes"] == 1
+    assert res["total_edges"] == 0
+    assert res["nodes"][0]["data"]["technologies"] == []
+
+
+def test_library_docstrings_maintenance_scripts_and_metadata_excluded(tmp_path):
+    repo_dir = tmp_path / "framework-with-scripts"
+    (repo_dir / "myfw").mkdir(parents=True)
+    (repo_dir / "scripts").mkdir(parents=True)
+    (repo_dir / "tools").mkdir(parents=True)
+
+    (repo_dir / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\n\n'
+        '[project]\nname = "myfw"\n'
+        'dependencies = ["starlette>=0.37.0"]\n'
+    )
+    # Metadata clutter that must never pollute Core evidence files
+    (repo_dir / "LICENSE").write_text("MIT License\n")
+    (repo_dir / "CITATION.cff").write_text("cff-version: 1.2.0\n")
+    (repo_dir / ".gitignore").write_text("__pycache__/\n")
+    (repo_dir / ".pre-commit-config.yaml").write_text("repos: []\n")
+    (repo_dir / ".python-version").write_text("3.11\n")
+
+    (repo_dir / "myfw" / "__init__.py").write_text("from .app import MyFW\n")
+    # Library file whose docstring shows `app = FastAPI()` and `from flask import Flask`
+    (repo_dir / "myfw" / "app.py").write_text(
+        'from starlette.applications import Starlette\n'
+        'class MyFW(Starlette):\n'
+        '    """\n'
+        '    Example:\n'
+        '        from flask import Flask\n'
+        '        app = FastAPI()\n'
+        '    """\n'
+        '    pass\n'
+    )
+    # Maintenance / docs / release scripts under scripts/ and tools/
+    (repo_dir / "scripts" / "docs.py").write_text(
+        "import jinja2\nimport httpx\nGITHUB = 'https://api.github.com/repos/x/y'\n"
+    )
+    (repo_dir / "tools" / "release.py").write_text(
+        "import requests\nURL = 'https://api.github.com/releases'\n"
+    )
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "myfw")
+
+    assert res["repository_type"] == "library"
+    assert res["entrypoint"] == "myfw/__init__.py (package)"
+
+    serialized = json.dumps(res).lower()
+    for unwanted in ("jinja2", "httpx", "requests", "github rest api", "flask"):
+        assert unwanted not in serialized, f"Maintenance/docstring leak: {unwanted}"
+
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+    assert "node-frontend" not in node_by_id
+    assert "node-external" not in node_by_id
+    assert "node-mod-scripts" not in node_by_id
+    assert "node-mod-tools" not in node_by_id
+    assert "node-mod-myfw" in node_by_id
+
+    core_files = node_by_id["node-entry"]["data"]["files"]
+    for meta_file in ("LICENSE", "CITATION.cff", ".gitignore", ".pre-commit-config.yaml", ".python-version"):
+        assert meta_file not in core_files
+    assert "pyproject.toml" in core_files
+    assert "myfw/__init__.py" in core_files
+
+
+def test_js_commented_bootstrap_does_not_misclassify_library(tmp_path):
+    repo_dir = tmp_path / "js-sdk"
+    (repo_dir / "src").mkdir(parents=True)
+    (repo_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "js-sdk",
+                "main": "src/index.ts",
+                "exports": {".": "./src/index.ts"},
+            }
+        )
+    )
+    (repo_dir / "src" / "index.ts").write_text(
+        "// Example server usage:\n"
+        "// const express = require('express');\n"
+        "/* const app = express();\n"
+        "   app.listen(3000);\n"
+        "   const mongoose = require('mongoose'); */\n"
+        "export function helper(x: string): string { return x.trim(); }\n"
+    )
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "js-sdk")
+
+    assert res["repository_type"] == "library"
+    assert res["entrypoint"] == "src/index.ts"
+    node_ids = {n["id"] for n in res["nodes"]}
+    assert "node-backend" not in node_ids
+    assert "node-db" not in node_ids
+
+
+def test_genuine_runtime_script_under_scripts_dir_preserved(tmp_path):
+    repo_dir = tmp_path / "script-runtime-app"
+    (repo_dir / "scripts").mkdir(parents=True)
+    (repo_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "script-runtime-app",
+                "scripts": {"start": "node scripts/server.js"},
+                "dependencies": {"express": "^4.19.0"},
+            }
+        )
+    )
+    (repo_dir / "scripts" / "server.js").write_text(
+        "const express = require('express');\n"
+        "const app = express();\n"
+        "app.listen(8080);\n"
+    )
+    # Non-runtime maintenance script in same repo remains ignored as non-primary
+    (repo_dir / "scripts" / "generate-docs.js").write_text(
+        "const jinja = require('swig');\n"
+    )
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "script-runtime-app")
+
+    assert res["repository_type"] == "application"
+    assert res["entrypoint"] == "scripts/server.js"
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+    assert "node-backend" in node_by_id
+    assert "Express.js" in node_by_id["node-backend"]["data"]["technologies"]
+    assert "scripts/server.js" in node_by_id["node-backend"]["data"]["files"]
+    assert "node-frontend" not in node_by_id
+    assert "node-mod-scripts" in node_by_id
+
+
+def test_truncated_docstring_syntax_error_does_not_trigger_runtime_bootstrap(tmp_path):
+    repo_dir = tmp_path / "truncated-lib"
+    (repo_dir / "libpkg").mkdir(parents=True)
+    (repo_dir / "pyproject.toml").write_text(
+        '[build-system]\nrequires = ["hatchling"]\n\n'
+        '[project]\nname = "libpkg"\n'
+        'dependencies = ["starlette>=0.37.0"]\n'
+    )
+    (repo_dir / "libpkg" / "__init__.py").write_text("from .core import Core\n")
+    # Simulate truncated chunk content ending inside an unclosed triple-quoted docstring
+    (repo_dir / "libpkg" / "core.py").write_text(
+        "class Core:\n"
+        '    """Example documentation cut off before closing delimiter:\n'
+        "    from flask import Flask\n"
+        "    app = FastAPI()\n"
+    )
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "libpkg")
+
+    assert res["repository_type"] == "library"
+    assert res["entrypoint"] == "libpkg/__init__.py (package)"
+    assert "flask" not in json.dumps(res).lower()
+
+
+@pytest.mark.asyncio
+async def test_indexed_overlapping_chunks_reconstruct_clean_docstrings(
+    async_client: AsyncClient, db_session: AsyncSession, mocker, tmp_path
+):
+    mocker.patch(
+        "app.services.github_service.GitHubService.fetch_repository_metadata",
+        return_value={
+            "github_url": "https://github.com/sample/chunked-lib",
+            "owner": "sample",
+            "name": "chunked-lib",
+            "description": "Chunked library repo",
+            "stars": 10,
+            "forks": 1,
+            "open_issues": 0,
+            "default_branch": "main",
+            "primary_language": "Python",
+            "languages": {"Python": 100},
+            "topics": [],
+        },
+    )
+
+    resp = await async_client.post(
+        "/api/v1/repos/analyze",
+        json={"github_url": "https://github.com/sample/chunked-lib"},
+    )
+    assert resp.status_code == 200
+    repo_id = resp.json()["id"]
+
+    # Chunk 1 ends right after opening """ docstring; Chunk 2 overlaps lines 3-5
+    chunk1 = (
+        "from starlette.applications import Starlette\n"
+        "class LibApp(Starlette):\n"
+        '    """\n'
+        "    Usage example:\n"
+        "        from flask import Flask\n"
+    )
+    chunk2 = (
+        '    """\n'
+        "    Usage example:\n"
+        "        from flask import Flask\n"
+        "        app = FastAPI()\n"
+        '    """\n'
+        "    pass\n"
+    )
+
+    db_session.add_all(
+        [
+            RepositoryFile(
+                repository_id=repo_id,
+                file_path="pyproject.toml",
+                language="TOML",
+                size_bytes=90,
+                total_lines=4,
+            ),
+            RepositoryFile(
+                repository_id=repo_id,
+                file_path="mylib/__init__.py",
+                language="Python",
+                size_bytes=30,
+                total_lines=1,
+            ),
+            RepositoryFile(
+                repository_id=repo_id,
+                file_path="mylib/applications.py",
+                language="Python",
+                size_bytes=200,
+                total_lines=9,
+            ),
+            CodeChunk(
+                repository_id=repo_id,
+                file_path="pyproject.toml",
+                language="TOML",
+                start_line=1,
+                end_line=4,
+                content=(
+                    '[build-system]\nrequires = ["hatchling"]\n'
+                    '[project]\nname = "mylib"\n'
+                    'dependencies = ["starlette>=0.37.0"]\n'
+                ),
+            ),
+            CodeChunk(
+                repository_id=repo_id,
+                file_path="mylib/__init__.py",
+                language="Python",
+                start_line=1,
+                end_line=1,
+                content="from .applications import LibApp\n",
+            ),
+            CodeChunk(
+                repository_id=repo_id,
+                file_path="mylib/applications.py",
+                language="Python",
+                start_line=1,
+                end_line=5,
+                content=chunk1,
+            ),
+            CodeChunk(
+                repository_id=repo_id,
+                file_path="mylib/applications.py",
+                language="Python",
+                start_line=3,
+                end_line=8,
+                content=chunk2,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    arch_resp = await async_client.post(f"/api/v1/repos/{repo_id}/architecture/generate")
+    assert arch_resp.status_code == 200
+    graph = arch_resp.json()
+
+    assert graph["repository_type"] == "library"
+    assert graph["entrypoint"] == "mylib/__init__.py (package)"
+    assert "flask" not in json.dumps(graph).lower()
+
+
+def test_module_edge_label_uses_singular_for_one_file(tmp_path):
+    repo_dir = tmp_path / "singular-mod"
+    (repo_dir / "config").mkdir(parents=True)
+    (repo_dir / "app").mkdir(parents=True)
+    (repo_dir / "package.json").write_text(json.dumps({"name": "singular-mod"}))
+    (repo_dir / "config" / "settings.js").write_text("module.exports = {};\n")
+    (repo_dir / "app" / "a.js").write_text("const x = 1;\n")
+    (repo_dir / "app" / "b.js").write_text("const y = 2;\n")
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "singular-mod")
+    edge_labels = {e["target"]: e["label"] for e in res["edges"]}
+    assert edge_labels["node-mod-config"] == "1 file"
+    assert edge_labels["node-mod-app"] == "2 files"
