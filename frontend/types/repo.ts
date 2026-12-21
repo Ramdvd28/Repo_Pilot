@@ -201,7 +201,15 @@ export interface QualityFinding {
 // Phase 7 Architecture Graph Types
 export interface ArchNodeData {
   label: string;
-  category: "core" | "frontend" | "backend" | "database" | "ai" | "external" | "module";
+  category:
+    | "core"
+    | "frontend"
+    | "backend"
+    | "database"
+    | "ai"
+    | "external"
+    | "module"
+    | "package";
   description: string;
   icon?: string;
   technologies?: string[];
@@ -209,6 +217,11 @@ export interface ArchNodeData {
   confidence?: string | null;
   provenance?: string | null;
   evidence_origins?: string[];
+  package_name?: string | null;
+  package_path?: string | null;
+  entrypoint?: string | null;
+  dependencies?: string[];
+  dev_dependencies?: string[];
 }
 
 export interface ArchNode {

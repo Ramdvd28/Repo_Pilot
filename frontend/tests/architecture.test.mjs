@@ -406,4 +406,81 @@ describe("architecture diagram export helpers", () => {
     assert.match(doc.svg, /Module: app\//);
     assert.match(doc.svg, /runs server/);
   });
+
+  it("renders workspace packages, package paths, and distinct edge relationship styles safely", () => {
+    const pkgNodes = [
+      {
+        id: "node-pkg-client",
+        type: "customNode",
+        position: { x: 40, y: 40 },
+        data: {
+          label: "@acme/client",
+          category: "package",
+          description: "tRPC client package",
+          package_name: "@acme/client",
+          package_path: "packages/client",
+          entrypoint: "packages/client/src/index.ts",
+          dependencies: ["@acme/server", "@trpc/client"],
+          technologies: ["TypeScript", "tRPC Client"],
+          files: ["packages/client/src/index.ts"],
+        },
+      },
+      {
+        id: "node-pkg-server",
+        type: "customNode",
+        position: { x: 420, y: 40 },
+        data: {
+          label: "@acme/server",
+          category: "package",
+          description: "tRPC server package",
+          package_name: "@acme/server",
+          package_path: "packages/server",
+          entrypoint: "packages/server/src/index.ts",
+          dependencies: ["@trpc/server"],
+          technologies: ["TypeScript", "tRPC Server"],
+          files: ["packages/server/src/index.ts"],
+        },
+      },
+    ];
+    const pkgEdges = [
+      {
+        id: "edge-client-server",
+        source: "node-pkg-client",
+        target: "node-pkg-server",
+        label: "type-only import",
+        relationship_type: "type_only",
+      },
+      {
+        id: "edge-server-client-cycle",
+        source: "node-pkg-server",
+        target: "node-pkg-client",
+        label: "runtime import",
+        relationship_type: "runtime",
+      },
+    ];
+
+    const groups = buildArchitectureTree(pkgNodes, pkgNodes, pkgEdges);
+    assert.deepEqual(groups.map((g) => g.id), ["group-packages"]);
+
+    const layout = computeDagreLayout(pkgNodes, pkgEdges, "TB");
+    const routes = routeArchitectureEdges(layout.nodes, layout.edges, "TB");
+    assert.equal(routes.size, 2);
+
+    const svgDoc = buildArchitectureSvg({
+      nodes: layout.nodes.map((n) => ({
+        id: n.id,
+        position: n.position,
+        initialWidth: n.layoutWidth,
+        initialHeight: n.layoutHeight,
+        data: { archNode: n },
+      })),
+      edges: layout.edges,
+      repoName: "trpc/examples-npm-monorepo",
+      routedEdges: routes,
+    });
+    assert.match(svgDoc.svg, /@acme\/client/);
+    assert.match(svgDoc.svg, /packages\/client/);
+    assert.match(svgDoc.svg, /stroke-dasharray="3 4"/);
+    assert.match(svgDoc.svg, /type-only import/);
+  });
 });

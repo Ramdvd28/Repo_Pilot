@@ -10,8 +10,8 @@ from app.services.clone_service import CloneService
 from app.services.repo_service import RepositoryService
 
 ARCH_GRAPH_ANALYSIS_TYPE = "architecture_graph"
-ARCH_GRAPH_VERSION = 3
-SUPPORTED_CACHED_VERSIONS = {2, 3}
+ARCH_GRAPH_VERSION = 4
+SUPPORTED_CACHED_VERSIONS = {2, 3, 4}
 
 
 class ArchitectureService:

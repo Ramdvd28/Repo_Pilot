@@ -18,6 +18,7 @@ export interface NodeCardLayoutMeta {
   width: number;
   height: number;
   displayLabel: string;
+  packagePath?: string;
   titleLines: string[];
   technologies: string[];
   techRows: string[][];
@@ -109,6 +110,7 @@ function packTechnologyRows(techs: string[], maxRowWidth: number): string[][] {
  */
 export function measureNodeCardSize(node: ArchNode): NodeCardLayoutMeta {
   const displayLabel = formatArchNodeLabel(node.data.label || node.id);
+  const packagePath = (node.data.package_path || "").trim() || undefined;
   const technologies = dedupeDisplayTechnologies(node.data.technologies);
   const longestTechW =
     technologies.length > 0
@@ -117,11 +119,11 @@ export function measureNodeCardSize(node: ArchNode): NodeCardLayoutMeta {
 
   const badgeText = (node.data.category || "module").toUpperCase();
   const badgeReserve = Math.max(54, Math.round(badgeText.length * 6.6 + 16));
-  const titleLen = displayLabel.length;
+  const titleLen = Math.max(displayLabel.length, packagePath ? packagePath.length + 4 : 0);
 
   let width = 276;
-  if (titleLen > 34 || technologies.length >= 3) width = 312;
-  if (titleLen > 50 || technologies.length >= 5) width = 336;
+  if (titleLen > 30 || technologies.length >= 3) width = 312;
+  if (titleLen > 48 || technologies.length >= 5) width = 336;
   width = Math.max(width, Math.min(370, longestTechW + 32));
 
   const titleAreaWidth = width - badgeReserve - 64; // icon box + gaps + horizontal padding
@@ -131,14 +133,19 @@ export function measureNodeCardSize(node: ArchNode): NodeCardLayoutMeta {
   const innerChipWidth = width - 28;
   const techRows = packTechnologyRows(technologies, innerChipWidth);
 
+  const pathHeight = packagePath ? 18 : 0;
   const titleHeight = Math.max(24, titleLines.length * 17);
   const techHeight = techRows.length > 0 ? techRows.length * 26 + 6 : 22;
-  const height = Math.max(DEFAULT_NODE_HEIGHT, 14 + titleHeight + 12 + techHeight + 12);
+  const height = Math.max(
+    DEFAULT_NODE_HEIGHT,
+    14 + titleHeight + pathHeight + 12 + techHeight + 12
+  );
 
   return {
     width,
     height,
     displayLabel,
+    packagePath,
     titleLines,
     technologies,
     techRows,
@@ -478,47 +485,25 @@ export function routeArchitectureEdges(
       const tx = dst.x + dst.width / 2 + inSpread;
       const ty = dst.y;
       const laneOffset = ((outIdx % 3) - 1) * 10;
-      const midY = (sy + ty) / 2 + laneOffset;
 
-      const directPoints =
-        Math.abs(sx - tx) < 2 && ty > sy
-          ? [
-              { x: sx, y: sy },
-              { x: tx, y: ty },
-            ]
-          : [
-              { x: sx, y: sy },
-              { x: sx, y: midY },
-              { x: tx, y: midY },
-              { x: tx, y: ty },
-            ];
+      // Backward/cyclic edge (target at or above source in vertical flow): route cleanly around side corridor
+      if (ty <= sy + 6) {
+        const leaveY = sy + 20 + (outIdx % 3) * 8;
+        const arriveY = ty - 22 - (inIdx % 3) * 8;
+        const rightCorridor = Math.max(...allRects.map((r) => r.x + r.width)) + 34 + (outIdx % 2) * 16;
+        const leftCorridor = Math.min(...allRects.map((r) => r.x)) - 34 - (outIdx % 2) * 16;
+        const centerSpan = Math.abs(src.x + src.width / 2 - (dst.x + dst.width / 2));
 
-      const hits = polylineHitsObstacles(directPoints, obstacles, 12);
-      if (hits.length === 0) {
-        bestPoints = directPoints;
-      } else {
-        // Generate clear vertical bypass corridors around all obstacles and inter-node gaps
-        const corridorCandidates = new Set<number>();
-        const corridorShift = ((corridorSlotCounter++ % 3) - 1) * 10;
-        for (const obs of obstacles) {
-          corridorCandidates.add(obs.x - 24 + corridorShift);
-          corridorCandidates.add(obs.x + obs.width + 24 + corridorShift);
+        // Pick closest unobstructed side bypass corridor (also checks inter-node gap for same-rank siblings)
+        const cands: number[] = [];
+        if (Math.abs(ty - sy) < Math.max(src.height, dst.height) + 40 && centerSpan >= 40) {
+          cands.push((src.x + src.width / 2 + dst.x + dst.width / 2) / 2);
         }
-        const sortedObs = [...obstacles].sort((a, b) => a.x - b.x);
-        for (let k = 0; k < sortedObs.length - 1; k++) {
-          const leftEnd = sortedObs[k].x + sortedObs[k].width;
-          const rightStart = sortedObs[k + 1].x;
-          if (rightStart - leftEnd >= 28) {
-            corridorCandidates.add((leftEnd + rightStart) / 2 + corridorShift);
-          }
-        }
+        cands.push(rightCorridor, leftCorridor);
 
-        const leaveY = Math.min(ty - 24, sy + 22 + (outIdx % 3) * 8);
-        const arriveY = Math.max(leaveY + 12, ty - 22 - (inIdx % 3) * 8);
         let chosen: Array<{ x: number; y: number }> | null = null;
         let chosenCost = Infinity;
-
-        for (const cX of Array.from(corridorCandidates)) {
+        for (const cX of cands) {
           const candidate = [
             { x: sx, y: sy },
             { x: sx, y: leaveY },
@@ -535,7 +520,73 @@ export function routeArchitectureEdges(
             }
           }
         }
-        bestPoints = chosen || directPoints;
+        bestPoints = chosen || [
+          { x: sx, y: sy },
+          { x: sx, y: leaveY },
+          { x: rightCorridor, y: leaveY },
+          { x: rightCorridor, y: arriveY },
+          { x: tx, y: arriveY },
+          { x: tx, y: ty },
+        ];
+      } else {
+        const midY = (sy + ty) / 2 + laneOffset;
+        const directPoints =
+          Math.abs(sx - tx) < 2 && ty > sy
+            ? [
+                { x: sx, y: sy },
+                { x: tx, y: ty },
+              ]
+            : [
+                { x: sx, y: sy },
+                { x: sx, y: midY },
+                { x: tx, y: midY },
+                { x: tx, y: ty },
+              ];
+
+        const hits = polylineHitsObstacles(directPoints, obstacles, 12);
+        if (hits.length === 0) {
+          bestPoints = directPoints;
+        } else {
+          // Generate clear vertical bypass corridors around all obstacles and inter-node gaps
+          const corridorCandidates = new Set<number>();
+          const corridorShift = ((corridorSlotCounter++ % 3) - 1) * 10;
+          for (const obs of obstacles) {
+            corridorCandidates.add(obs.x - 24 + corridorShift);
+            corridorCandidates.add(obs.x + obs.width + 24 + corridorShift);
+          }
+          const sortedObs = [...obstacles].sort((a, b) => a.x - b.x);
+          for (let k = 0; k < sortedObs.length - 1; k++) {
+            const leftEnd = sortedObs[k].x + sortedObs[k].width;
+            const rightStart = sortedObs[k + 1].x;
+            if (rightStart - leftEnd >= 28) {
+              corridorCandidates.add((leftEnd + rightStart) / 2 + corridorShift);
+            }
+          }
+
+          const leaveY = Math.min(ty - 24, sy + 22 + (outIdx % 3) * 8);
+          const arriveY = Math.max(leaveY + 12, ty - 22 - (inIdx % 3) * 8);
+          let chosen: Array<{ x: number; y: number }> | null = null;
+          let chosenCost = Infinity;
+
+          for (const cX of Array.from(corridorCandidates)) {
+            const candidate = [
+              { x: sx, y: sy },
+              { x: sx, y: leaveY },
+              { x: cX, y: leaveY },
+              { x: cX, y: arriveY },
+              { x: tx, y: arriveY },
+              { x: tx, y: ty },
+            ];
+            if (polylineHitsObstacles(candidate, obstacles, 10).length === 0) {
+              const cost = polylineLength(candidate);
+              if (cost < chosenCost) {
+                chosenCost = cost;
+                chosen = candidate;
+              }
+            }
+          }
+          bestPoints = chosen || directPoints;
+        }
       }
     } else {
       // Horizontal Left -> Right routing
@@ -544,63 +595,78 @@ export function routeArchitectureEdges(
       const tx = dst.x;
       const ty = dst.y + dst.height / 2 + inSpread;
       const laneOffset = ((outIdx % 3) - 1) * 10;
-      const midX = (sx + tx) / 2 + laneOffset;
 
-      const directPoints =
-        Math.abs(sy - ty) < 2 && tx > sx
-          ? [
-              { x: sx, y: sy },
-              { x: tx, y: ty },
-            ]
-          : [
-              { x: sx, y: sy },
-              { x: midX, y: sy },
-              { x: midX, y: ty },
-              { x: tx, y: ty },
-            ];
-
-      const hits = polylineHitsObstacles(directPoints, obstacles, 12);
-      if (hits.length === 0) {
-        bestPoints = directPoints;
+      if (tx <= sx + 6) {
+        const leaveX = sx + 22 + (outIdx % 3) * 8;
+        const arriveX = tx - 22 - (inIdx % 3) * 8;
+        const bottomCorridor = Math.max(...allRects.map((r) => r.y + r.height)) + 34 + (outIdx % 2) * 16;
+        const topCorridor = Math.min(...allRects.map((r) => r.y)) - 34 - (outIdx % 2) * 16;
+        bestPoints = [
+          { x: sx, y: sy },
+          { x: leaveX, y: sy },
+          { x: leaveX, y: Math.abs(sy - topCorridor) < Math.abs(sy - bottomCorridor) ? topCorridor : bottomCorridor },
+          { x: arriveX, y: Math.abs(sy - topCorridor) < Math.abs(sy - bottomCorridor) ? topCorridor : bottomCorridor },
+          { x: arriveX, y: ty },
+          { x: tx, y: ty },
+        ];
       } else {
-        const corridorCandidates = new Set<number>();
-        const corridorShift = ((corridorSlotCounter++ % 3) - 1) * 10;
-        for (const obs of obstacles) {
-          corridorCandidates.add(obs.y - 24 + corridorShift);
-          corridorCandidates.add(obs.y + obs.height + 24 + corridorShift);
-        }
-        const sortedObs = [...obstacles].sort((a, b) => a.y - b.y);
-        for (let k = 0; k < sortedObs.length - 1; k++) {
-          const topEnd = sortedObs[k].y + sortedObs[k].height;
-          const bottomStart = sortedObs[k + 1].y;
-          if (bottomStart - topEnd >= 28) {
-            corridorCandidates.add((topEnd + bottomStart) / 2 + corridorShift);
+        const midX = (sx + tx) / 2 + laneOffset;
+        const directPoints =
+          Math.abs(sy - ty) < 2 && tx > sx
+            ? [
+                { x: sx, y: sy },
+                { x: tx, y: ty },
+              ]
+            : [
+                { x: sx, y: sy },
+                { x: midX, y: sy },
+                { x: midX, y: ty },
+                { x: tx, y: ty },
+              ];
+
+        const hits = polylineHitsObstacles(directPoints, obstacles, 12);
+        if (hits.length === 0) {
+          bestPoints = directPoints;
+        } else {
+          const corridorCandidates = new Set<number>();
+          const corridorShift = ((corridorSlotCounter++ % 3) - 1) * 10;
+          for (const obs of obstacles) {
+            corridorCandidates.add(obs.y - 24 + corridorShift);
+            corridorCandidates.add(obs.y + obs.height + 24 + corridorShift);
           }
-        }
-
-        const leaveX = Math.min(tx - 24, sx + 22 + (outIdx % 3) * 8);
-        const arriveX = Math.max(leaveX + 12, tx - 22 - (inIdx % 3) * 8);
-        let chosen: Array<{ x: number; y: number }> | null = null;
-        let chosenCost = Infinity;
-
-        for (const cY of Array.from(corridorCandidates)) {
-          const candidate = [
-            { x: sx, y: sy },
-            { x: leaveX, y: sy },
-            { x: leaveX, y: cY },
-            { x: arriveX, y: cY },
-            { x: arriveX, y: ty },
-            { x: tx, y: ty },
-          ];
-          if (polylineHitsObstacles(candidate, obstacles, 10).length === 0) {
-            const cost = polylineLength(candidate);
-            if (cost < chosenCost) {
-              chosenCost = cost;
-              chosen = candidate;
+          const sortedObs = [...obstacles].sort((a, b) => a.y - b.y);
+          for (let k = 0; k < sortedObs.length - 1; k++) {
+            const topEnd = sortedObs[k].y + sortedObs[k].height;
+            const bottomStart = sortedObs[k + 1].y;
+            if (bottomStart - topEnd >= 28) {
+              corridorCandidates.add((topEnd + bottomStart) / 2 + corridorShift);
             }
           }
+
+          const leaveX = Math.min(tx - 24, sx + 22 + (outIdx % 3) * 8);
+          const arriveX = Math.max(leaveX + 12, tx - 22 - (inIdx % 3) * 8);
+          let chosen: Array<{ x: number; y: number }> | null = null;
+          let chosenCost = Infinity;
+
+          for (const cY of Array.from(corridorCandidates)) {
+            const candidate = [
+              { x: sx, y: sy },
+              { x: leaveX, y: sy },
+              { x: leaveX, y: cY },
+              { x: arriveX, y: cY },
+              { x: arriveX, y: ty },
+              { x: tx, y: ty },
+            ];
+            if (polylineHitsObstacles(candidate, obstacles, 10).length === 0) {
+              const cost = polylineLength(candidate);
+              if (cost < chosenCost) {
+                chosenCost = cost;
+                chosen = candidate;
+              }
+            }
+          }
+          bestPoints = chosen || directPoints;
         }
-        bestPoints = chosen || directPoints;
       }
     }
 

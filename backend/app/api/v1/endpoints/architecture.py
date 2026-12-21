@@ -19,6 +19,11 @@ class NodeDataSchema(BaseModel):
     confidence: Optional[str] = None
     provenance: Optional[str] = None
     evidence_origins: List[str] = Field(default_factory=list)
+    package_name: Optional[str] = None
+    package_path: Optional[str] = None
+    entrypoint: Optional[str] = None
+    dependencies: List[str] = Field(default_factory=list)
+    dev_dependencies: List[str] = Field(default_factory=list)
 
 
 class NodePositionSchema(BaseModel):
@@ -45,7 +50,7 @@ class ArchitectureGraphResponse(BaseModel):
     repository_name: str
     repository_type: str = "unknown"
     entrypoint: Optional[str] = None
-    analysis_version: int = 3
+    analysis_version: int = 4
     total_nodes: int
     total_edges: int
     nodes: List[NodeSchema]

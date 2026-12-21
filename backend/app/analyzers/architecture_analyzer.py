@@ -1,6 +1,7 @@
 import ast
 import io
 import json
+import posixpath
 import re
 import tokenize
 from pathlib import Path
@@ -197,9 +198,28 @@ ORIGIN_PRIORITY = {
 }
 
 
+def _longest_workspace_root(
+    rel_path: str,
+    workspace_roots: Optional[Set[str]] = None,
+) -> Optional[str]:
+    if not workspace_roots:
+        return None
+    normalized = rel_path.replace("\\", "/").strip("/")
+    best: Optional[str] = None
+    for root in workspace_roots:
+        clean_root = root.replace("\\", "/").strip("/")
+        if not clean_root:
+            continue
+        if normalized == clean_root or normalized.startswith(f"{clean_root}/"):
+            if best is None or len(clean_root) > len(best):
+                best = clean_root
+    return best
+
+
 def classify_file_origin(
     rel_path: str,
     referenced_runtime_paths: Optional[Set[str]] = None,
+    workspace_roots: Optional[Set[str]] = None,
 ) -> str:
     """
     Classifies a repository file into a general-purpose provenance origin:
@@ -211,7 +231,16 @@ def classify_file_origin(
     if not parts:
         return ORIGIN_METADATA_NON_SOURCE
 
+    ws_root = _longest_workspace_root(normalized, workspace_roots)
+    rel_within_ws = (
+        normalized[len(ws_root) + 1 :]
+        if ws_root and normalized.startswith(f"{ws_root}/")
+        else normalized
+    )
+    ws_parts = [p for p in rel_within_ws.split("/") if p]
+
     dirs_lower = [p.lower() for p in parts[:-1]]
+    ws_dirs_lower = [p.lower() for p in ws_parts[:-1]]
     filename_lower = parts[-1].lower()
     ext = Path(filename_lower).suffix.lower()
 
@@ -227,7 +256,7 @@ def classify_file_origin(
             return ORIGIN_DEV_DEPENDENCY
         return ORIGIN_CONFIGURATION
 
-    if any(d in TEST_DIR_NAMES for d in dirs_lower):
+    if any(d in TEST_DIR_NAMES for d in (ws_dirs_lower if ws_root else dirs_lower)):
         return ORIGIN_TESTS_FIXTURES
 
     if (
@@ -238,10 +267,12 @@ def classify_file_origin(
     ):
         return ORIGIN_TESTS_FIXTURES
 
-    if any(d in DOC_DIR_NAMES for d in dirs_lower):
+    if any(d in DOC_DIR_NAMES for d in (ws_dirs_lower if ws_root else dirs_lower)):
         return ORIGIN_DOCUMENTATION_EXAMPLES
 
-    if any(d in TOOLING_DIR_NAMES for d in dirs_lower):
+    # Tooling/scripts outside declared workspace roots are non-primary by default;
+    # inside declared workspace packages (e.g. tooling/typescript), inspect the package itself.
+    if ws_root is None and any(d in TOOLING_DIR_NAMES for d in dirs_lower):
         return ORIGIN_TOOLING_SCRIPTS
 
     if (
@@ -249,6 +280,7 @@ def classify_file_origin(
         or any(d == ".github" for d in dirs_lower)
         or filename_lower.startswith(("next.config.", "vite.config.", "tsconfig"))
         or filename_lower == "makefile"
+        or (ws_root is not None and ext == ".json" and not filename_lower.endswith(".test.json"))
     ):
         return ORIGIN_CONFIGURATION
 
@@ -293,10 +325,361 @@ def _parse_package_json(
         if isinstance(block, dict):
             dev_deps.update(str(k).lower() for k in block.keys())
 
-    for key in ("main", "module", "exports", "bin", "scripts", "workspaces"):
+    for key in ("name", "main", "module", "types", "typings", "exports", "bin", "scripts", "workspaces"):
         if key in parsed and parsed[key] is not None:
             meta[key] = parsed[key]
     return prod_deps, dev_deps, meta
+
+
+def _extract_workspace_globs_from_package_json(
+    meta: Dict[str, Any]
+) -> Tuple[List[str], List[str]]:
+    """Supports both array syntax (`[\"packages/*\"]`) and object syntax (`{\"packages\": [...]}`)."""
+    includes: List[str] = []
+    excludes: List[str] = []
+    raw_ws = meta.get("workspaces")
+    patterns: List[str] = []
+    if isinstance(raw_ws, list):
+        patterns = [str(p).strip() for p in raw_ws if isinstance(p, str)]
+    elif isinstance(raw_ws, dict):
+        pkgs = raw_ws.get("packages")
+        if isinstance(pkgs, list):
+            patterns = [str(p).strip() for p in pkgs if isinstance(p, str)]
+
+    for pat in patterns:
+        if not pat:
+            continue
+        if pat.startswith("!"):
+            excludes.append(pat[1:].lstrip("./").rstrip("/"))
+        else:
+            includes.append(pat.lstrip("./").rstrip("/"))
+    return includes, excludes
+
+
+def _parse_pnpm_workspace_yaml(content: str) -> Tuple[List[str], List[str]]:
+    includes: List[str] = []
+    excludes: List[str] = []
+    in_packages = False
+    for raw_line in content.splitlines():
+        line = re.sub(r"\s+#.*$", "", raw_line).rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if re.match(r"^packages\s*:\s*$", stripped):
+            in_packages = True
+            continue
+        if in_packages:
+            if not raw_line.startswith((" ", "\t", "-")) and ":" in stripped:
+                in_packages = False
+                continue
+            m = re.match(r"^-\s*['\"]?([^'\"]+)['\"]?\s*$", stripped)
+            if m:
+                pat = m.group(1).strip()
+                if pat.startswith("!"):
+                    excludes.append(pat[1:].lstrip("./").rstrip("/"))
+                elif pat:
+                    includes.append(pat.lstrip("./").rstrip("/"))
+    return includes, excludes
+
+
+def _parse_lerna_json(content: str) -> Tuple[List[str], List[str], bool]:
+    includes: List[str] = []
+    excludes: List[str] = []
+    uses_workspaces = False
+    try:
+        parsed = json.loads(content)
+    except Exception:
+        return includes, excludes, uses_workspaces
+    if not isinstance(parsed, dict):
+        return includes, excludes, uses_workspaces
+    uses_workspaces = bool(parsed.get("useWorkspaces"))
+    pkgs = parsed.get("packages")
+    if isinstance(pkgs, list):
+        for pat in pkgs:
+            if isinstance(pat, str) and pat.strip():
+                clean = pat.strip()
+                if clean.startswith("!"):
+                    excludes.append(clean[1:].lstrip("./").rstrip("/"))
+                else:
+                    includes.append(clean.lstrip("./").rstrip("/"))
+    return includes, excludes, uses_workspaces
+
+
+def _parse_cargo_workspace_members(content: str) -> Tuple[List[str], List[str]]:
+    includes: List[str] = []
+    excludes: List[str] = []
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(content)
+            ws = data.get("workspace")
+            if isinstance(ws, dict):
+                for raw in ws.get("members") or []:
+                    if isinstance(raw, str) and raw.strip():
+                        includes.append(raw.strip().lstrip("./").rstrip("/"))
+                for raw in ws.get("exclude") or []:
+                    if isinstance(raw, str) and raw.strip():
+                        excludes.append(raw.strip().lstrip("./").rstrip("/"))
+                return includes, excludes
+        except Exception:
+            pass
+
+    section = ""
+    collecting: Optional[str] = None
+    for raw_line in content.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            section = line.lower()
+            collecting = None
+            continue
+        if section == "[workspace]":
+            if line.startswith("members"):
+                collecting = "members"
+            elif line.startswith("exclude"):
+                collecting = "exclude"
+            if collecting:
+                for tok in re.findall(r"['\"]([^'\"]+)['\"]", line):
+                    target = includes if collecting == "members" else excludes
+                    target.append(tok.strip().lstrip("./").rstrip("/"))
+                if "]" in line:
+                    collecting = None
+    return includes, excludes
+
+
+def _parse_go_work(content: str) -> List[str]:
+    dirs: List[str] = []
+    in_use_block = False
+    for raw_line in content.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("use (") or line == "use(":
+            in_use_block = True
+            continue
+        if in_use_block:
+            if ")" in line:
+                in_use_block = False
+                before = line.split(")", 1)[0].strip()
+                if before:
+                    dirs.append(before.strip("\"'").lstrip("./").rstrip("/"))
+                continue
+            dirs.append(line.strip("\"'").lstrip("./").rstrip("/"))
+        elif line.startswith("use "):
+            rest = line[4:].strip().strip("\"'").lstrip("./").rstrip("/")
+            if rest and rest != ".":
+                dirs.append(rest)
+    return [d for d in dirs if d and d != "."]
+
+
+def _parse_python_workspace_members(content: str) -> Tuple[List[str], List[str]]:
+    includes: List[str] = []
+    excludes: List[str] = []
+    if tomllib is None:
+        return includes, excludes
+    try:
+        data = tomllib.loads(content)
+    except Exception:
+        return includes, excludes
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return includes, excludes
+    for key in ("uv", "rye"):
+        cfg = tool.get(key)
+        if isinstance(cfg, dict) and isinstance(cfg.get("workspace"), dict):
+            ws = cfg["workspace"]
+            for raw in ws.get("members") or []:
+                if isinstance(raw, str) and raw.strip():
+                    includes.append(raw.strip().lstrip("./").rstrip("/"))
+            for raw in ws.get("exclude") or []:
+                if isinstance(raw, str) and raw.strip():
+                    excludes.append(raw.strip().lstrip("./").rstrip("/"))
+    return includes, excludes
+
+
+def _glob_matches_dir(dir_path: str, pattern: str) -> bool:
+    clean_dir = dir_path.replace("\\", "/").strip("./").strip("/")
+    clean_pat = pattern.replace("\\", "/").strip("./").strip("/")
+    if not clean_dir or not clean_pat:
+        return False
+
+    # Translate workspace glob syntax safely (`**` crosses '/', `*` does not)
+    regex_parts: List[str] = ["^"]
+    i = 0
+    n = len(clean_pat)
+    while i < n:
+        if clean_pat[i : i + 2] == "**":
+            if i + 2 < n and clean_pat[i + 2] == "/":
+                regex_parts.append("(?:.+/)?")
+                i += 3
+            else:
+                regex_parts.append(".+")
+                i += 2
+        elif clean_pat[i] == "*":
+            regex_parts.append("[^/]+")
+            i += 1
+        elif clean_pat[i] == "?":
+            regex_parts.append("[^/]")
+            i += 1
+        else:
+            regex_parts.append(re.escape(clean_pat[i]))
+            i += 1
+    regex_parts.append("$")
+    return bool(re.match("".join(regex_parts), clean_dir))
+
+
+def _discover_workspaces(
+    files: List[Dict[str, Any]],
+) -> Tuple[List[str], Dict[str, Any]]:
+    """
+    Discovers monorepo workspace package directories using root workspace manifests
+    and resolves them against actual indexed repository files (never assuming a
+    package exists from an unpopulated glob alone).
+    """
+    include_globs: List[str] = []
+    exclude_globs: List[str] = []
+    workspace_managers: List[str] = []
+    use_lerna_workspaces = False
+
+    manifest_basenames = {
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "cargo.toml",
+        "go.mod",
+    }
+
+    manifest_dirs: Set[str] = set()
+    non_empty_dirs: Set[str] = set()
+    all_paths: List[str] = []
+
+    for f in files:
+        rel_path = str(f.get("file_path", "")).replace("\\", "/").strip("/")
+        if not rel_path:
+            continue
+        all_paths.append(rel_path)
+        content = f.get("content") or ""
+        lower_path = rel_path.lower()
+        basename = Path(rel_path).name.lower()
+        parts = [p for p in rel_path.split("/") if p]
+
+        # Skip ignored / test / doc subtrees when scanning candidate workspace roots
+        dir_parts_lower = [p.lower() for p in parts[:-1]]
+        if any(d in IGNORED_TOP_DIRS for d in dir_parts_lower):
+            continue
+        in_test_or_doc = any(
+            d in TEST_DIR_NAMES or d in DOC_DIR_NAMES for d in dir_parts_lower
+        )
+
+        # Root workspace manifests
+        if rel_path == "package.json":
+            _, _, meta = _parse_package_json(content)
+            inc, exc = _extract_workspace_globs_from_package_json(meta)
+            if inc:
+                include_globs.extend(inc)
+                exclude_globs.extend(exc)
+                if "pnpm Workspaces" not in workspace_managers:
+                    workspace_managers.append("npm Workspaces")
+        elif rel_path == "pnpm-workspace.yaml":
+            inc, exc = _parse_pnpm_workspace_yaml(content)
+            if inc:
+                include_globs.extend(inc)
+                exclude_globs.extend(exc)
+                # Prefer pnpm label over generic npm label when pnpm-workspace.yaml exists
+                if "npm Workspaces" in workspace_managers:
+                    workspace_managers.remove("npm Workspaces")
+                if "pnpm Workspaces" not in workspace_managers:
+                    workspace_managers.append("pnpm Workspaces")
+        elif rel_path == "lerna.json":
+            inc, exc, use_ws = _parse_lerna_json(content)
+            use_lerna_workspaces = use_ws
+            if inc:
+                include_globs.extend(inc)
+                exclude_globs.extend(exc)
+            if inc or use_ws:
+                if "Lerna" not in workspace_managers:
+                    workspace_managers.append("Lerna")
+        elif rel_path == "Cargo.toml":
+            inc, exc = _parse_cargo_workspace_members(content)
+            if inc:
+                include_globs.extend(inc)
+                exclude_globs.extend(exc)
+                if "Cargo Workspaces" not in workspace_managers:
+                    workspace_managers.append("Cargo Workspaces")
+        elif rel_path == "go.work":
+            go_dirs = _parse_go_work(content)
+            if go_dirs:
+                include_globs.extend(go_dirs)
+                if "Go Workspaces" not in workspace_managers:
+                    workspace_managers.append("Go Workspaces")
+        elif rel_path == "pyproject.toml":
+            inc, exc = _parse_python_workspace_members(content)
+            if inc:
+                include_globs.extend(inc)
+                exclude_globs.extend(exc)
+                if "Python Workspaces" not in workspace_managers:
+                    workspace_managers.append("Python Workspaces")
+
+        # Record real sub-directories backed by actual files
+        if len(parts) >= 2 and not in_test_or_doc:
+            parent_dir = "/".join(parts[:-1])
+            non_empty_dirs.add(parent_dir)
+            if basename in manifest_basenames or basename.startswith("requirements"):
+                manifest_dirs.add(parent_dir)
+
+    if use_lerna_workspaces and not include_globs and manifest_dirs:
+        include_globs.append("**")
+
+    matched_roots: Set[str] = set()
+    if include_globs:
+        # 1. Resolve manifest-bearing directories matching workspace globs (preserves nested manifests)
+        for mdir in sorted(manifest_dirs):
+            if any(_glob_matches_dir(mdir, p) for p in include_globs) and not any(
+                _glob_matches_dir(mdir, ex) for ex in exclude_globs
+            ):
+                matched_roots.add(mdir)
+
+        # 2. Resolve direct directory patterns without a manifest ONLY if they are
+        # not a subdirectory of an already-matched workspace package
+        for ndir in sorted(non_empty_dirs):
+            if ndir in matched_roots:
+                continue
+            if any(_glob_matches_dir(ndir, p) for p in include_globs) and not any(
+                _glob_matches_dir(ndir, ex) for ex in exclude_globs
+            ):
+                is_subdir_of_pkg = any(
+                    ndir.startswith(f"{existing}/") for existing in matched_roots
+                )
+                contains_child_pkg = any(
+                    existing.startswith(f"{ndir}/") for existing in manifest_dirs
+                )
+                if not is_subdir_of_pkg and not contains_child_pkg:
+                    # Only include manifest-less dir if pattern explicitly targets that depth
+                    # (prevents matching bare `packages/nested/sub/src` from `packages/**`)
+                    exact_or_shallow = any(
+                        "**" not in pat and _glob_matches_dir(ndir, pat)
+                        for pat in include_globs
+                    )
+                    if exact_or_shallow:
+                        matched_roots.add(ndir)
+    elif len(manifest_dirs) >= 2:
+        # Sub-manifest fallback for multi-package repositories without explicit root glob list
+        non_tooling_manifests = {
+            d
+            for d in manifest_dirs
+            if d.split("/", 1)[0].lower() not in TOOLING_DIR_NAMES
+        }
+        if len(non_tooling_manifests) >= 2:
+            matched_roots = non_tooling_manifests
+
+    ordered_roots = sorted(matched_roots, key=lambda p: (p.count("/"), p))
+    return ordered_roots, {
+        "include_globs": include_globs,
+        "exclude_globs": exclude_globs,
+        "workspace_managers": workspace_managers,
+        "has_workspace_config": bool(include_globs),
+    }
 
 
 def _is_dev_extra_group(group_name: str) -> bool:
@@ -628,12 +1011,55 @@ def _has_executable_server_bootstrap(content: str, ext: str) -> bool:
         cleaned = _strip_js_comments(content, keep_strings=False)
         return bool(
             re.search(
-                r"\bapp\s*\.\s*listen\s*\(|(?:http\.)?createServer\s*\(|\bcreateRoot\s*\(|\bexpress\s*\(\s*\)",
+                r"\bapp\s*\.\s*listen\s*\(|\bserver\s*\.\s*listen\s*\(|(?:http\.)?createServer\s*\(|\bcreateHTTPServer\s*\(|\bcreateRoot\s*\(|\bexpress\s*\(\s*\)",
                 cleaned,
             )
         )
 
     return False
+
+
+def _extract_ts_js_imports_detailed(
+    content: str,
+) -> List[Tuple[str, bool]]:
+    """
+    Extracts structured JS/TS import/export/require specifiers as
+    [(raw_specifier, is_type_only), ...] while ignoring comments.
+    """
+    code_only = _strip_js_comments(content, keep_strings=True)
+    results: List[Tuple[str, bool]] = []
+
+    # 1. `import ... from '...'` and `export ... from '...'`
+    stmt_re = re.compile(
+        r"\b(import|export)\s+(type\s+)?(\*\s+as\s+[A-Za-z_$][\w$]*|\{[^};]*\}|[A-Za-z_$][\w$]*(?:\s*,\s*(?:\{[^};]*\}|\*\s+as\s+[A-Za-z_$][\w$]*))?)\s+from\s*['\"]([^'\"]+)['\"]",
+        re.MULTILINE,
+    )
+    for m in stmt_re.finditer(code_only):
+        kw_type = bool(m.group(2))
+        clause = (m.group(3) or "").strip()
+        spec = m.group(4).strip()
+        if not spec:
+            continue
+
+        is_type = kw_type
+        if not is_type and clause.startswith("{") and clause.endswith("}"):
+            inner = [part.strip() for part in clause[1:-1].split(",") if part.strip()]
+            if inner and all(re.match(r"^type\s+", part) for part in inner):
+                is_type = True
+        results.append((spec, is_type))
+
+    # 2. Side-effect `import '...'`, CommonJS `require('...')`, dynamic `import('...')`
+    for pat in (
+        r"(?:^|[;\n])\s*import\s*['\"]([^'\"]+)['\"]",
+        r"\brequire\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+        r"\bimport\s*\(\s*['\"]([^'\"]+)['\"]\s*\)",
+    ):
+        for m in re.finditer(pat, code_only):
+            spec = m.group(1).strip()
+            if spec:
+                results.append((spec, False))
+
+    return results
 
 
 def _extract_imports(content: str, ext: str) -> Tuple[Set[str], Set[str]]:
@@ -936,6 +1362,15 @@ class ArchitectureAnalyzer:
         "actix-web": "Actix Web",
         "axum": "Axum",
         "rocket": "Rocket",
+        "@trpc/server": "tRPC Server",
+        "@apollo/server": "Apollo GraphQL Server",
+    }
+
+    CLIENT_RPC_PACKAGES = {
+        "@trpc/client": "tRPC Client",
+        "@trpc/react-query": "tRPC React",
+        "@trpc/next": "tRPC Next.js",
+        "graphql-request": "GraphQL Client",
     }
 
     DATABASE_PACKAGES = {
@@ -1162,9 +1597,744 @@ class ArchitectureAnalyzer:
 
         return None
 
+    def _build_workspace_architecture(
+        self,
+        files: List[Dict[str, Any]],
+        repo_name: str,
+        workspace_roots: List[str],
+        workspace_meta: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Builds a granular workspace-aware monorepo graph preserving individual package
+        boundaries, per-package technologies/entrypoints, and typed inter-package edges
+        (runtime, type_only, configuration, development, inferred).
+        """
+        workspace_set = set(workspace_roots)
+        referenced_runtime_paths = _collect_referenced_runtime_paths(files)
+
+        root_prog_langs: Set[str] = set()
+        root_config_files: List[str] = []
+        root_prod_files: List[str] = []
+        root_non_ws_modules: Dict[str, List[str]] = {}
+        root_non_ws_langs: Dict[str, Set[str]] = {}
+        pkg_buckets: Dict[str, List[Dict[str, Any]]] = {r: [] for r in workspace_roots}
+
+        for f in files:
+            rel_path = str(f.get("file_path", "")).replace("\\", "/").strip("/")
+            if not rel_path:
+                continue
+            ws_owner = _longest_workspace_root(rel_path, workspace_set)
+            if ws_owner is not None:
+                pkg_buckets[ws_owner].append(f)
+            else:
+                file_origin = classify_file_origin(rel_path, referenced_runtime_paths, workspace_set)
+                lang = f.get("language")
+                if lang in PROGRAMMING_LANGUAGES and file_origin in (ORIGIN_PRODUCTION_SOURCE, ORIGIN_CONFIGURATION):
+                    root_prog_langs.add(lang)
+                if file_origin == ORIGIN_PRODUCTION_SOURCE:
+                    root_prod_files.append(rel_path)
+                    parts = [p for p in rel_path.split("/") if p]
+                    top_dir = parts[0] if len(parts) > 1 else None
+                    if (
+                        top_dir
+                        and top_dir not in IGNORED_TOP_DIRS
+                        and top_dir.lower() not in TEST_DIR_NAMES
+                        and top_dir.lower() not in DOC_DIR_NAMES
+                        and (top_dir.lower() not in TOOLING_DIR_NAMES or rel_path in referenced_runtime_paths)
+                    ):
+                        root_non_ws_modules.setdefault(top_dir, []).append(rel_path)
+                        if lang in PROGRAMMING_LANGUAGES:
+                            root_non_ws_langs.setdefault(top_dir, set()).add(lang)
+                elif file_origin == ORIGIN_CONFIGURATION:
+                    root_config_files.append(rel_path)
+
+        # Analyze each evidenced workspace package independently
+        pkg_profiles: Dict[str, Dict[str, Any]] = {}
+        pkg_by_name: Dict[str, str] = {}
+
+        for ws_root in workspace_roots:
+            bucket = pkg_buckets[ws_root]
+            if not bucket:
+                continue
+
+            slug = re.sub(r"[^a-z0-9]+", "-", ws_root.lower()).strip("-") or "pkg"
+            pkg_id = f"node-pkg-{slug}"
+
+            pkg_name: Optional[str] = None
+            pkg_langs: Set[str] = set()
+            pkg_prod_files: List[str] = []
+            pkg_config_files: List[str] = []
+            pkg_prod_contents: Dict[str, str] = {}
+
+            declared_prod_deps: List[str] = []
+            declared_dev_deps: List[str] = []
+            explicit_targets: List[str] = []
+            py_scripts: List[str] = []
+            tsconfig_extends: List[str] = []
+            has_server_bootstrap = False
+            has_ui_files = False
+
+            fe_tracker = _TechEvidenceTracker()
+            be_tracker = _TechEvidenceTracker()
+            client_tracker = _TechEvidenceTracker()
+            db_tracker = _TechEvidenceTracker()
+            ai_tracker = _TechEvidenceTracker()
+            ext_tracker = _TechEvidenceTracker()
+
+            parsed_ts_js_imports: List[Tuple[str, str, bool]] = []  # (file_path, specifier, is_type_only)
+            parsed_other_imports: List[Tuple[str, str]] = []  # (file_path, specifier)
+
+            # Collect manifest + source records scoped exclusively to ws_root
+            for f in bucket:
+                rel_path = str(f.get("file_path", "")).replace("\\", "/").strip("/")
+                content = f.get("content") or ""
+                lang = f.get("language")
+                file_origin = classify_file_origin(rel_path, referenced_runtime_paths, workspace_set)
+
+                if lang in PROGRAMMING_LANGUAGES and file_origin in (ORIGIN_PRODUCTION_SOURCE, ORIGIN_CONFIGURATION):
+                    pkg_langs.add(lang)
+                    root_prog_langs.add(lang)
+
+                basename = Path(rel_path).name.lower()
+                ext = Path(rel_path).suffix.lower()
+
+                if file_origin == ORIGIN_PRODUCTION_SOURCE:
+                    pkg_prod_files.append(rel_path)
+                    if content:
+                        pkg_prod_contents[rel_path] = content
+                elif file_origin == ORIGIN_CONFIGURATION:
+                    pkg_config_files.append(rel_path)
+
+                if basename == "package.json":
+                    p_deps, d_deps, meta = _parse_package_json(content)
+                    if isinstance(meta.get("name"), str) and meta["name"].strip():
+                        pkg_name = meta["name"].strip()
+                    declared_prod_deps.extend(sorted(p_deps))
+                    declared_dev_deps.extend(sorted(d_deps))
+                    for dep in p_deps:
+                        if dep in self.FRONTEND_PACKAGES:
+                            fe_tracker.record(self.FRONTEND_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.BACKEND_PACKAGES:
+                            be_tracker.record(self.BACKEND_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.CLIENT_RPC_PACKAGES:
+                            client_tracker.record(self.CLIENT_RPC_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.DATABASE_PACKAGES:
+                            db_tracker.record(self.DATABASE_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.AI_PACKAGES:
+                            ai_tracker.record(self.AI_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.EXTERNAL_PACKAGES:
+                            ext_tracker.record(self.EXTERNAL_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+
+                    # Prioritize source entrypoints (`types` if .ts/.js, scripts, then `main` if not compiled dist/)
+                    types_target = meta.get("types") or meta.get("typings")
+                    if isinstance(types_target, str) and not types_target.endswith(".d.ts"):
+                        explicit_targets.append(f"{ws_root}/{types_target.lstrip('./')}")
+                    if isinstance(meta.get("main"), str):
+                        explicit_targets.append(f"{ws_root}/{meta['main'].lstrip('./')}")
+                    if isinstance(meta.get("scripts"), dict):
+                        for sk in ("dev:tsx", "start", "dev"):
+                            scmd = str(meta["scripts"].get(sk) or "")
+                            m = re.search(r"(?:node|nodemon|ts-node|tsx)\s+(?:watch\s+)?([A-Za-z0-9_.\-/]+)", scmd)
+                            if m:
+                                explicit_targets.append(f"{ws_root}/{m.group(1).lstrip('./')}")
+                elif basename == "pyproject.toml":
+                    p_deps, o_deps, d_deps, meta = _parse_pyproject_toml(content)
+                    if tomllib is not None:
+                        try:
+                            tdata = tomllib.loads(content)
+                            tname = (tdata.get("project") or {}).get("name") or ((tdata.get("tool") or {}).get("poetry") or {}).get("name")
+                            if isinstance(tname, str) and tname.strip():
+                                pkg_name = tname.strip()
+                        except Exception:
+                            pass
+                    declared_prod_deps.extend(sorted(p_deps | o_deps))
+                    declared_dev_deps.extend(sorted(d_deps))
+                    if meta.get("scripts"):
+                        py_scripts.extend(str(v) for v in meta["scripts"].values() if isinstance(v, str))
+                    for dep in (p_deps | o_deps):
+                        if dep in self.FRONTEND_PACKAGES:
+                            fe_tracker.record(self.FRONTEND_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.BACKEND_PACKAGES:
+                            be_tracker.record(self.BACKEND_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.DATABASE_PACKAGES:
+                            db_tracker.record(self.DATABASE_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.AI_PACKAGES:
+                            ai_tracker.record(self.AI_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.EXTERNAL_PACKAGES:
+                            ext_tracker.record(self.EXTERNAL_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                elif basename.startswith("requirements") and ext == ".txt":
+                    req_origin = ORIGIN_DEV_DEPENDENCY if file_origin == ORIGIN_DEV_DEPENDENCY else ORIGIN_PRODUCTION_DEPENDENCY
+                    for line in content.splitlines():
+                        dep = _strip_version_spec(line)
+                        if dep:
+                            if req_origin == ORIGIN_PRODUCTION_DEPENDENCY:
+                                declared_prod_deps.append(dep)
+                                if dep in self.BACKEND_PACKAGES:
+                                    be_tracker.record(self.BACKEND_PACKAGES[dep], rel_path, dep_origin := ORIGIN_PRODUCTION_DEPENDENCY)
+                                if dep in self.DATABASE_PACKAGES:
+                                    db_tracker.record(self.DATABASE_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                                if dep in self.AI_PACKAGES:
+                                    ai_tracker.record(self.AI_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                                if dep in self.EXTERNAL_PACKAGES:
+                                    ext_tracker.record(self.EXTERNAL_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                            else:
+                                declared_dev_deps.append(dep)
+                elif basename == "cargo.toml":
+                    p_deps, d_deps = _parse_cargo_workspace_members(content)
+                    # Parse regular [dependencies] / [package].name
+                    c_prod, c_dev = _parse_cargo_toml(content)
+                    declared_prod_deps.extend(sorted(c_prod))
+                    declared_dev_deps.extend(sorted(c_dev))
+                    m_name = re.search(r'^\s*name\s*=\s*["\']([^"\']+)["\']', content, re.MULTILINE)
+                    if m_name:
+                        pkg_name = m_name.group(1).strip()
+                    for dep in c_prod:
+                        if dep in self.BACKEND_PACKAGES:
+                            be_tracker.record(self.BACKEND_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.DATABASE_PACKAGES:
+                            db_tracker.record(self.DATABASE_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                elif basename == "go.mod":
+                    m_mod = re.search(r"^\s*module\s+([^\s]+)", content, re.MULTILINE)
+                    if m_mod:
+                        pkg_name = m_mod.group(1).strip()
+                    for dep in _parse_go_mod(content):
+                        declared_prod_deps.append(dep)
+                        if dep in self.BACKEND_PACKAGES:
+                            be_tracker.record(self.BACKEND_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                        if dep in self.DATABASE_PACKAGES:
+                            db_tracker.record(self.DATABASE_PACKAGES[dep], rel_path, ORIGIN_PRODUCTION_DEPENDENCY)
+                elif basename.startswith("tsconfig") and ext == ".json":
+                    try:
+                        tsc_data = json.loads(content)
+                        ext_val = tsc_data.get("extends") if isinstance(tsc_data, dict) else None
+                        if isinstance(ext_val, str) and ext_val.strip():
+                            tsconfig_extends.append(ext_val.strip())
+                        elif isinstance(ext_val, list):
+                            tsconfig_extends.extend(str(v).strip() for v in ext_val if isinstance(v, str))
+                    except Exception:
+                        m_ext = re.search(r'"extends"\s*:\s*"([^"]+)"', content)
+                        if m_ext:
+                            tsconfig_extends.append(m_ext.group(1).strip())
+
+                # Source file analysis within package boundaries
+                if file_origin == ORIGIN_PRODUCTION_SOURCE:
+                    if ext in (".tsx", ".jsx", ".vue", ".svelte", ".html", ".ejs", ".pug", ".hbs", ".swig"):
+                        has_ui_files = True
+                    if content and ext in CODE_EXTENSIONS:
+                        if _has_executable_server_bootstrap(content, ext):
+                            has_server_bootstrap = True
+                        if ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
+                            cleaned = _strip_js_comments(content, keep_strings=False)
+                            if re.search(r"(?:http\.)?createServer\s*\(|\bcreateHTTPServer\s*\(", cleaned):
+                                be_tracker.record("Node.js HTTP Server", rel_path, file_origin)
+                            for spec, is_type in _extract_ts_js_imports_detailed(content):
+                                parsed_ts_js_imports.append((rel_path, spec, is_type))
+                                if not spec.startswith("."):
+                                    pkg_key = "/".join(spec.split("/")[:2]).lower() if spec.startswith("@") and "/" in spec else spec.split("/")[0].lower()
+                                    origin_use = ORIGIN_PRODUCTION_SOURCE if not is_type else ORIGIN_OPTIONAL_DEPENDENCY
+                                    if pkg_key in self.FRONTEND_PACKAGES:
+                                        fe_tracker.record(self.FRONTEND_PACKAGES[pkg_key], rel_path, origin_use)
+                                    if pkg_key in self.BACKEND_PACKAGES:
+                                        be_tracker.record(self.BACKEND_PACKAGES[pkg_key], rel_path, origin_use)
+                                    if pkg_key in self.CLIENT_RPC_PACKAGES:
+                                        client_tracker.record(self.CLIENT_RPC_PACKAGES[pkg_key], rel_path, origin_use)
+                                    if pkg_key in self.DATABASE_PACKAGES:
+                                        db_tracker.record(self.DATABASE_PACKAGES[pkg_key], rel_path, origin_use)
+                                    if pkg_key in self.AI_PACKAGES:
+                                        ai_tracker.record(self.AI_PACKAGES[pkg_key], rel_path, origin_use)
+                                    if pkg_key in self.EXTERNAL_PACKAGES:
+                                        ext_tracker.record(self.EXTERNAL_PACKAGES[pkg_key], rel_path, origin_use)
+                        else:
+                            mods, _rels = _extract_imports(content, ext)
+                            for mod in mods:
+                                parsed_other_imports.append((rel_path, mod))
+                                if mod in self.FRONTEND_PACKAGES:
+                                    fe_tracker.record(self.FRONTEND_PACKAGES[mod], rel_path, file_origin)
+                                if mod in self.BACKEND_PACKAGES:
+                                    be_tracker.record(self.BACKEND_PACKAGES[mod], rel_path, file_origin)
+                                if mod in self.DATABASE_PACKAGES:
+                                    db_tracker.record(self.DATABASE_PACKAGES[mod], rel_path, file_origin)
+                                if mod in self.AI_PACKAGES:
+                                    ai_tracker.record(self.AI_PACKAGES[mod], rel_path, file_origin)
+                                if mod in self.EXTERNAL_PACKAGES:
+                                    ext_tracker.record(self.EXTERNAL_PACKAGES[mod], rel_path, file_origin)
+
+            # Determine if this workspace package is config-only (e.g. @acme/tsconfig)
+            is_config_pkg = (
+                len(pkg_prod_files) == 0
+                and len(pkg_config_files) > 0
+            )
+            if is_config_pkg and any("tsconfig" in p.lower() for p in pkg_config_files) or (pkg_name and "tsconfig" in pkg_name.lower() and not pkg_prod_files):
+                config_techs = ["TypeScript Config"]
+            elif is_config_pkg:
+                config_techs = ["Configuration"]
+            else:
+                config_techs = []
+
+            pkg_frameworks = _dedupe_preserve_order(
+                be_tracker.primary_technologies()
+                + client_tracker.primary_technologies()
+                + fe_tracker.primary_technologies()
+                + db_tracker.primary_technologies()
+                + ai_tracker.primary_technologies()
+                + ext_tracker.primary_technologies()
+                + config_techs,
+                limit=8,
+            )
+            pkg_technologies = _dedupe_preserve_order(
+                sorted(pkg_langs) + pkg_frameworks,
+                limit=8,
+            )
+
+            # Pick package entrypoint from package source + config files
+            pkg_prod_set = set(pkg_prod_files)
+            pkg_all_set = set(pkg_prod_files + pkg_config_files)
+            pkg_entrypoint: Optional[str] = None
+            for cand in explicit_targets:
+                norm_cand = posixpath.normpath(cand).lstrip("./")
+                if norm_cand in pkg_prod_set:
+                    pkg_entrypoint = norm_cand
+                    break
+            if not pkg_entrypoint:
+                rel_ordered = sorted(
+                    pkg_prod_files,
+                    key=lambda p: (
+                        0 if Path(p).name.lower() in self.ENTRYPOINT_NAMES else 1,
+                        p.count("/"),
+                        p,
+                    ),
+                )
+                if rel_ordered:
+                    pkg_entrypoint = rel_ordered[0]
+                elif pkg_config_files:
+                    pkg_entrypoint = sorted(pkg_config_files, key=lambda p: (p.count("/"), p))[0]
+
+            # Honest role classification (do NOT infer browser UI on a client package or DB on server)
+            if is_config_pkg:
+                role = "Shared Config"
+                icon = "Layers"
+            elif be_tracker.has_primary_evidence() or has_server_bootstrap:
+                role = "Server"
+                icon = "Server"
+            elif fe_tracker.has_primary_evidence() or has_ui_files:
+                role = "Frontend App"
+                icon = "Layout"
+            elif client_tracker.has_primary_evidence():
+                role = "Client"
+                icon = "Package"
+            else:
+                role = "Package"
+                icon = "Package"
+
+            display_name = pkg_name or ws_root
+            tech_note = f" Stack: {', '.join(pkg_technologies)}." if pkg_technologies else ""
+            entry_note = f" Entrypoint: {pkg_entrypoint}." if pkg_entrypoint else ""
+            role_desc = (
+                f"{role} workspace package '{display_name}' at '{ws_root}/' "
+                f"({len(pkg_prod_files)} source file(s), {len(pkg_config_files)} config file(s))."
+                f"{tech_note}{entry_note}"
+            )
+
+            ranked_pkg_files = _dedupe_preserve_order(
+                ([pkg_entrypoint] if pkg_entrypoint else [])
+                + sorted(pkg_prod_files, key=lambda p: (p.count("/"), p))
+                + sorted(pkg_config_files, key=lambda p: (p.count("/"), p)),
+                limit=8,
+            )
+
+            origins_used = [
+                o
+                for o in (
+                    ORIGIN_PRODUCTION_SOURCE if pkg_prod_files else None,
+                    ORIGIN_CONFIGURATION if pkg_config_files else None,
+                    ORIGIN_PRODUCTION_DEPENDENCY if declared_prod_deps else None,
+                )
+                if o
+            ]
+
+            pkg_profiles[ws_root] = {
+                "id": pkg_id,
+                "package_name": display_name,
+                "package_path": ws_root,
+                "role": role,
+                "icon": icon,
+                "is_config_pkg": is_config_pkg,
+                "is_server": role == "Server",
+                "technologies": pkg_technologies,
+                "entrypoint": pkg_entrypoint,
+                "files": ranked_pkg_files,
+                "dependencies": _dedupe_preserve_order(declared_prod_deps, limit=25),
+                "dev_dependencies": _dedupe_preserve_order(declared_dev_deps, limit=25),
+                "tsconfig_extends": tsconfig_extends,
+                "parsed_ts_js_imports": parsed_ts_js_imports,
+                "parsed_other_imports": parsed_other_imports,
+                "db_techs": db_tracker.primary_technologies(),
+                "ai_techs": ai_tracker.primary_technologies(),
+                "ext_techs": ext_tracker.primary_technologies(),
+                "db_files": db_tracker.ranked_files(primary_only=True, limit=6),
+                "ai_files": ai_tracker.ranked_files(primary_only=True, limit=6),
+                "ext_files": ext_tracker.ranked_files(primary_only=True, limit=6),
+                "description": role_desc,
+                "confidence": "high" if (pkg_prod_files or pkg_config_files) else "medium",
+                "provenance": ORIGIN_PRODUCTION_SOURCE if pkg_prod_files else ORIGIN_CONFIGURATION,
+                "evidence_origins": origins_used,
+            }
+
+            if pkg_name:
+                pkg_by_name[pkg_name.lower()] = ws_root
+            pkg_by_name[ws_root.lower()] = ws_root
+
+        # Pick monorepo-level representative entrypoint if a runtime/server workspace exists
+        monorepo_entrypoint: Optional[str] = None
+        for ws_root in workspace_roots:
+            prof = pkg_profiles.get(ws_root)
+            if prof and prof["is_server"] and prof["entrypoint"]:
+                monorepo_entrypoint = prof["entrypoint"]
+                break
+        if not monorepo_entrypoint:
+            for ws_root in workspace_roots:
+                prof = pkg_profiles.get(ws_root)
+                if prof and prof["role"] in ("Frontend App", "Client", "Package") and prof["entrypoint"]:
+                    monorepo_entrypoint = prof["entrypoint"]
+                    break
+
+        ws_managers = workspace_meta.get("workspace_managers") or []
+        core_techs = _dedupe_preserve_order(
+            sorted(root_prog_langs) + ws_managers,
+            limit=8,
+        )
+        meaningful_root_configs = [
+            p
+            for p in root_config_files
+            if Path(p).name.lower() in ARCHITECTURAL_CONFIG_FILENAMES
+            or p.lower().startswith("tsconfig")
+        ]
+        core_files = _dedupe_preserve_order(
+            sorted(meaningful_root_configs, key=lambda p: (p.count("/"), p))
+            + ([monorepo_entrypoint] if monorepo_entrypoint else []),
+            limit=8,
+        )
+
+        nodes: List[Dict[str, Any]] = [
+            {
+                "id": "node-entry",
+                "type": "customNode",
+                "data": {
+                    "label": f"{repo_name} (Monorepo)",
+                    "category": "core",
+                    "description": (
+                        f"Monorepo containing {len(pkg_profiles)} evidenced workspace package(s)"
+                        f"{' managed via ' + ', '.join(ws_managers) if ws_managers else ''}. "
+                        f"Languages: {', '.join(sorted(root_prog_langs)) or 'source files'}."
+                    ),
+                    "icon": "Layers",
+                    "technologies": core_techs,
+                    "files": core_files,
+                    "entrypoint": monorepo_entrypoint,
+                    "confidence": "high",
+                    "provenance": ORIGIN_CONFIGURATION if meaningful_root_configs else ORIGIN_PRODUCTION_SOURCE,
+                    "evidence_origins": [o for o in (ORIGIN_CONFIGURATION if meaningful_root_configs else None, ORIGIN_PRODUCTION_SOURCE if root_prog_langs else None) if o],
+                },
+                "position": {"x": 350, "y": 50},
+            }
+        ]
+        edges: List[Dict[str, Any]] = []
+
+        # Emit one node per evidenced workspace package
+        for idx, ws_root in enumerate(workspace_roots):
+            prof = pkg_profiles.get(ws_root)
+            if not prof:
+                continue
+            nodes.append({
+                "id": prof["id"],
+                "type": "customNode",
+                "data": {
+                    "label": prof["package_name"],
+                    "category": "package",
+                    "description": prof["description"],
+                    "icon": prof["icon"],
+                    "technologies": prof["technologies"],
+                    "files": prof["files"],
+                    "package_name": prof["package_name"],
+                    "package_path": prof["package_path"],
+                    "entrypoint": prof["entrypoint"],
+                    "dependencies": prof["dependencies"],
+                    "dev_dependencies": prof["dev_dependencies"],
+                    "confidence": prof["confidence"],
+                    "provenance": prof["provenance"],
+                    "evidence_origins": prof["evidence_origins"],
+                },
+                "position": {"x": 100 + idx * 240, "y": 240},
+            })
+            edges.append({
+                "id": f"edge-entry-{prof['id']}",
+                "source": "node-entry",
+                "target": prof["id"],
+                "label": f"workspace: {prof['package_path']}",
+                "relationship_type": "workspace",
+            })
+
+        def _match_internal_specifier(spec: str, current_file: str, src_ws: str) -> Optional[str]:
+            if spec.startswith("."):
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(current_file), spec))
+                target_ws = _longest_workspace_root(resolved, workspace_set)
+                if target_ws and target_ws != src_ws:
+                    return target_ws
+                return None
+
+            low = spec.lower()
+            if low in pkg_by_name and pkg_by_name[low] != src_ws:
+                return pkg_by_name[low]
+            # Handle subpath imports like `@acme/tsconfig/node24.json` or `@acme/shared/utils`
+            if low.startswith("@"):
+                parts = low.split("/")
+                if len(parts) >= 2:
+                    scoped = "/".join(parts[:2])
+                    if scoped in pkg_by_name and pkg_by_name[scoped] != src_ws:
+                        return pkg_by_name[scoped]
+            else:
+                head = low.split("/", 1)[0]
+                if head in pkg_by_name and pkg_by_name[head] != src_ws:
+                    return pkg_by_name[head]
+            return None
+
+        # Resolve inter-package relationships (strictly typed)
+        for src_ws in workspace_roots:
+            src_prof = pkg_profiles.get(src_ws)
+            if not src_prof:
+                continue
+
+            relations: Dict[str, Dict[str, Any]] = {}
+
+            def _rel(dst_ws: str) -> Dict[str, Any]:
+                return relations.setdefault(
+                    dst_ws,
+                    {
+                        "has_runtime": False,
+                        "has_type_only": False,
+                        "config_labels": [],
+                        "has_dev_dep": False,
+                        "has_prod_dep": False,
+                    },
+                )
+
+            for file_path, spec, is_type in src_prof["parsed_ts_js_imports"]:
+                dst_ws = _match_internal_specifier(spec, file_path, src_ws)
+                if dst_ws:
+                    if is_type:
+                        _rel(dst_ws)["has_type_only"] = True
+                    else:
+                        _rel(dst_ws)["has_runtime"] = True
+
+            for file_path, mod in src_prof["parsed_other_imports"]:
+                dst_ws = _match_internal_specifier(mod, file_path, src_ws)
+                if dst_ws:
+                    _rel(dst_ws)["has_runtime"] = True
+
+            for ext_ref in src_prof["tsconfig_extends"]:
+                dst_ws = _match_internal_specifier(ext_ref, f"{src_ws}/tsconfig.json", src_ws)
+                if dst_ws:
+                    _rel(dst_ws)["config_labels"].append("tsconfig extends")
+
+            for dep in src_prof["dependencies"]:
+                dst_ws = _match_internal_specifier(dep, f"{src_ws}/package.json", src_ws)
+                if dst_ws:
+                    _rel(dst_ws)["has_prod_dep"] = True
+
+            for dep in src_prof["dev_dependencies"]:
+                dst_ws = _match_internal_specifier(dep, f"{src_ws}/package.json", src_ws)
+                if dst_ws:
+                    _rel(dst_ws)["has_dev_dep"] = True
+
+            for dst_ws in sorted(relations.keys()):
+                dst_prof = pkg_profiles.get(dst_ws)
+                if not dst_prof:
+                    continue
+                r = relations[dst_ws]
+                if r["has_runtime"]:
+                    rel_type = "runtime"
+                    edge_label = "runtime import"
+                elif r["has_type_only"]:
+                    rel_type = "type_only"
+                    edge_label = "type-only import"
+                elif r["config_labels"]:
+                    rel_type = "configuration"
+                    edge_label = r["config_labels"][0]
+                elif dst_prof["is_config_pkg"] and (r["has_prod_dep"] or r["has_dev_dep"]):
+                    rel_type = "configuration"
+                    edge_label = "shared config"
+                elif r["has_dev_dep"]:
+                    rel_type = "development"
+                    edge_label = "devDependency"
+                elif r["has_prod_dep"]:
+                    rel_type = "inferred"
+                    edge_label = "workspace dependency"
+                else:
+                    continue
+
+                edges.append({
+                    "id": f"edge-{src_prof['id']}-{dst_prof['id']}",
+                    "source": src_prof["id"],
+                    "target": dst_prof["id"],
+                    "label": edge_label,
+                    "relationship_type": rel_type,
+                })
+
+        # Cross-cutting infrastructure (DB / AI / External) ONLY when genuinely evidenced
+        agg_db_techs = _dedupe_preserve_order(
+            [t for p in pkg_profiles.values() for t in p["db_techs"]], limit=8
+        )
+        if agg_db_techs:
+            db_files = _dedupe_preserve_order(
+                [f for p in pkg_profiles.values() for f in p["db_files"]], limit=8
+            )
+            nodes.append({
+                "id": "node-db",
+                "type": "customNode",
+                "data": {
+                    "label": f"Data Store ({', '.join(agg_db_techs[:4])})",
+                    "category": "database",
+                    "description": f"Evidenced persistence layer using {', '.join(agg_db_techs)}.",
+                    "icon": "Database",
+                    "technologies": agg_db_techs,
+                    "files": db_files,
+                    "confidence": "high",
+                    "provenance": ORIGIN_PRODUCTION_DEPENDENCY,
+                    "evidence_origins": [ORIGIN_PRODUCTION_DEPENDENCY],
+                },
+                "position": {"x": 500, "y": 420},
+            })
+            for prof in pkg_profiles.values():
+                if prof["db_techs"]:
+                    edges.append({
+                        "id": f"edge-{prof['id']}-db",
+                        "source": prof["id"],
+                        "target": "node-db",
+                        "label": ", ".join(prof["db_techs"][:3]),
+                        "relationship_type": "runtime",
+                    })
+
+        agg_ai_techs = _dedupe_preserve_order(
+            [t for p in pkg_profiles.values() for t in p["ai_techs"]], limit=8
+        )
+        if agg_ai_techs:
+            ai_files = _dedupe_preserve_order(
+                [f for p in pkg_profiles.values() for f in p["ai_files"]], limit=8
+            )
+            nodes.append({
+                "id": "node-ai",
+                "type": "customNode",
+                "data": {
+                    "label": f"AI / ML Integration ({', '.join(agg_ai_techs[:4])})",
+                    "category": "ai",
+                    "description": f"Evidenced AI/LLM dependencies: {', '.join(agg_ai_techs)}.",
+                    "icon": "Sparkles",
+                    "technologies": agg_ai_techs,
+                    "files": ai_files,
+                    "confidence": "high",
+                    "provenance": ORIGIN_PRODUCTION_DEPENDENCY,
+                    "evidence_origins": [ORIGIN_PRODUCTION_DEPENDENCY],
+                },
+                "position": {"x": 260, "y": 420},
+            })
+            for prof in pkg_profiles.values():
+                if prof["ai_techs"]:
+                    edges.append({
+                        "id": f"edge-{prof['id']}-ai",
+                        "source": prof["id"],
+                        "target": "node-ai",
+                        "label": ", ".join(prof["ai_techs"][:3]),
+                        "relationship_type": "runtime",
+                    })
+
+        agg_ext_techs = _dedupe_preserve_order(
+            [t for p in pkg_profiles.values() for t in p["ext_techs"]], limit=8
+        )
+        if agg_ext_techs:
+            ext_files = _dedupe_preserve_order(
+                [f for p in pkg_profiles.values() for f in p["ext_files"]], limit=8
+            )
+            nodes.append({
+                "id": "node-external",
+                "type": "customNode",
+                "data": {
+                    "label": f"External Services ({', '.join(agg_ext_techs[:4])})",
+                    "category": "external",
+                    "description": f"Evidenced external APIs/SDKs: {', '.join(agg_ext_techs)}.",
+                    "icon": "Layers",
+                    "technologies": agg_ext_techs,
+                    "files": ext_files,
+                    "confidence": "high",
+                    "provenance": ORIGIN_PRODUCTION_DEPENDENCY,
+                    "evidence_origins": [ORIGIN_PRODUCTION_DEPENDENCY],
+                },
+                "position": {"x": 740, "y": 420},
+            })
+            for prof in pkg_profiles.values():
+                if prof["ext_techs"]:
+                    edges.append({
+                        "id": f"edge-{prof['id']}-external",
+                        "source": prof["id"],
+                        "target": "node-external",
+                        "label": ", ".join(prof["ext_techs"][:3]),
+                        "relationship_type": "runtime",
+                    })
+
+        # Only include non-workspace modules if standalone production code dirs exist outside workspaces
+        non_ws_selected = [
+            (mod, paths)
+            for mod, paths in sorted(root_non_ws_modules.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            if any(p.lower().endswith(CODE_EXTENSIONS + (".html", ".ejs", ".swig", ".sql")) for p in paths)
+        ][:4]
+        for idx, (mod, paths) in enumerate(non_ws_selected):
+            mod_id = f"node-mod-{mod}"
+            ordered_paths = sorted(paths, key=lambda p: (p.count("/"), p))
+            nodes.append({
+                "id": mod_id,
+                "type": "customNode",
+                "data": {
+                    "label": f"Module: {mod}/",
+                    "category": "module",
+                    "description": f"{len(paths)} standalone production file(s) under '{mod}/'.",
+                    "icon": "Folder",
+                    "technologies": sorted(root_non_ws_langs.get(mod, set())),
+                    "files": _dedupe_preserve_order(ordered_paths, limit=8),
+                    "confidence": "high",
+                    "provenance": ORIGIN_PRODUCTION_SOURCE,
+                    "evidence_origins": [ORIGIN_PRODUCTION_SOURCE],
+                },
+                "position": {"x": 100 + idx * 210, "y": 530},
+            })
+            edges.append({
+                "id": f"edge-entry-{mod}",
+                "source": "node-entry",
+                "target": mod_id,
+                "label": f"{len(paths)} file" if len(paths) == 1 else f"{len(paths)} files",
+                "relationship_type": "verified",
+            })
+
+        return {
+            "repository_name": repo_name,
+            "repository_type": "monorepo",
+            "entrypoint": monorepo_entrypoint or "Not confidently identified",
+            "analysis_version": 4,
+            "total_nodes": len(nodes),
+            "total_edges": len(edges),
+            "nodes": nodes,
+            "edges": edges,
+        }
+
     def analyze_indexed_files(
         self, files: List[Dict[str, Any]], repo_name: str
     ) -> Dict[str, Any]:
+        workspace_roots, workspace_meta = _discover_workspaces(files)
+        if workspace_roots:
+            return self._build_workspace_architecture(
+                files=files,
+                repo_name=repo_name,
+                workspace_roots=workspace_roots,
+                workspace_meta=workspace_meta,
+            )
         prog_languages: Set[str] = set()
         descriptor_languages: Set[str] = set()
 
@@ -1769,7 +2939,7 @@ class ArchitectureAnalyzer:
             "repository_name": repo_name,
             "repository_type": repo_type,
             "entrypoint": entrypoint_display,
-            "analysis_version": 3,
+            "analysis_version": 4,
             "total_nodes": len(nodes),
             "total_edges": len(edges),
             "nodes": nodes,

@@ -30,6 +30,7 @@ import {
   Layout,
   Loader2,
   Maximize2,
+  Package,
   Server,
   Sparkles,
   X,
@@ -124,6 +125,14 @@ const CATEGORY_STYLES: Record<
     iconColor: "text-amber-400",
     minimapColor: "#fbbf24",
   },
+  package: {
+    border: "border-teal-500/55",
+    selectedBorder: "border-teal-300 ring-2 ring-teal-400/70 shadow-lg shadow-teal-500/25",
+    bg: "bg-slate-900/95",
+    badge: "bg-teal-500/15 text-teal-300 border-teal-500/30",
+    iconColor: "text-teal-400",
+    minimapColor: "#2dd4bf",
+  },
   module: {
     border: "border-slate-500/70",
     selectedBorder: "border-cyan-300 ring-2 ring-cyan-400/70 shadow-lg shadow-cyan-500/25",
@@ -141,6 +150,7 @@ const CATEGORY_ICON_MAP: Record<string, React.ComponentType<{ className?: string
   database: Database,
   ai: Sparkles,
   external: Github,
+  package: Package,
   module: Folder,
 };
 
@@ -175,9 +185,16 @@ const ArchitectureFlowNode = memo(function ArchitectureFlowNode({
           <div className="p-1.5 rounded-lg bg-slate-800/90 border border-slate-700/70 shrink-0 mt-0.5">
             <IconComp className={`w-3.5 h-3.5 ${style.iconColor}`} />
           </div>
-          <span className="text-xs font-bold text-white leading-snug break-words">
-            {layoutMeta.displayLabel}
-          </span>
+          <div className="min-w-0">
+            <span className="text-xs font-bold text-white leading-snug break-words block">
+              {layoutMeta.displayLabel}
+            </span>
+            {layoutMeta.packagePath && (
+              <span className="text-[10px] font-mono text-gray-400 block truncate">
+                {layoutMeta.packagePath}
+              </span>
+            )}
+          </div>
         </div>
 
         <span
@@ -318,25 +335,46 @@ function VisualGraphCanvas({
           hasSelection &&
           (e.source === selectedNodeId || e.target === selectedNodeId);
         const isDimmed = hasSelection && !isConnected;
-        const isInferred = e.relationship_type === "inferred";
+        const relType = e.relationship_type || "verified";
+        const isAnimatedRuntime = isConnected && (relType === "verified" || relType === "runtime" || relType === "workspace");
+        const strokeDasharray =
+          relType === "type_only"
+            ? "3 4"
+            : relType === "configuration"
+              ? "8 4 2 4"
+              : relType === "development"
+                ? "4 4"
+                : relType === "inferred"
+                  ? "6 4"
+                  : undefined;
+        const baseColor =
+          relType === "type_only"
+            ? "#38bdf8"
+            : relType === "configuration"
+              ? "#a78bfa"
+              : relType === "development"
+                ? "#64748b"
+                : hasSelection
+                  ? "#64748b"
+                  : "#94a3b8";
 
         return {
           id: e.id,
           source: e.source,
           target: e.target,
           type: "architectureEdge",
-          animated: isConnected && !isInferred,
+          animated: isAnimatedRuntime,
           zIndex: isConnected ? 20 : 2,
           markerEnd: {
             type: MarkerType.ArrowClosed,
             width: 16,
             height: 16,
-            color: isConnected ? "#22d3ee" : hasSelection ? "#64748b" : "#cbd5e1",
+            color: isConnected ? "#22d3ee" : relType === "type_only" ? "#38bdf8" : relType === "configuration" ? "#a78bfa" : "#cbd5e1",
           },
           style: {
-            stroke: isConnected ? "#22d3ee" : hasSelection ? "#64748b" : "#94a3b8",
+            stroke: isConnected ? "#22d3ee" : baseColor,
             strokeWidth: isConnected ? 2.5 : 1.75,
-            strokeDasharray: isInferred ? "6 4" : undefined,
+            strokeDasharray,
             opacity: isDimmed ? 0.72 : 1,
           },
           data: {
@@ -568,11 +606,19 @@ function VisualGraphCanvas({
       <div className="px-4 py-2.5 bg-gray-900/70 border-t border-border/50 flex flex-wrap items-center gap-4 text-[11px] text-gray-400 font-mono">
         <span className="flex items-center gap-1.5">
           <span className="inline-block w-5 h-0.5 bg-slate-300" />
-          Verified relation
+          Runtime / Verified
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="inline-block w-5 h-0.5 border-b border-dashed border-slate-300" />
-          Inferred dependency
+          <span className="inline-block w-5 h-0.5 border-b border-dotted border-sky-400" />
+          Type-only
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block w-5 h-0.5 border-b border-dashed border-violet-400" />
+          Config / Extends
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="inline-block w-5 h-0.5 border-b border-dashed border-slate-400" />
+          Inferred / Dev
         </span>
         <span className="ml-auto text-gray-500">
           Click node to inspect • Click canvas or press Esc to deselect

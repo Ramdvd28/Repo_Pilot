@@ -24,6 +24,7 @@ import {
   CheckCircle2,
   GitFork,
   LayoutGrid,
+  Package,
   X,
 } from "lucide-react";
 import { api, ApiError } from "@/services/api";
@@ -100,16 +101,19 @@ export default function ArchitectureVisualizationPage() {
     }
   };
 
-  const loadGraph = async () => {
+  const loadGraph = async (isCancelled?: () => boolean) => {
     try {
       const repoData = await api.getRepo(repoId);
+      if (isCancelled?.()) return;
       setRepo(repoData);
 
       const graphData = await api.getArchitectureGraph(repoId);
+      if (isCancelled?.()) return;
       setGraph(graphData);
       setSelectedNode(null);
       setLoading(false);
     } catch (err) {
+      if (isCancelled?.()) return;
       setLoading(false);
       if (err instanceof ApiError) {
         setError(err.message);
@@ -120,7 +124,12 @@ export default function ArchitectureVisualizationPage() {
   };
 
   useEffect(() => {
-    if (repoId) loadGraph();
+    if (!repoId) return;
+    let cancelled = false;
+    loadGraph(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [repoId]);
 
   const handleRegenerate = async () => {
@@ -176,11 +185,13 @@ export default function ArchitectureVisualizationPage() {
     database: Database,
     ai: Sparkles,
     external: Github,
+    package: Package,
     module: Folder,
   };
 
   const categoryDefinitions = [
     { id: "core", label: "Core App" },
+    { id: "package", label: "Workspace Packages" },
     { id: "frontend", label: "Frontend / UI" },
     { id: "backend", label: "Backend / Server" },
     { id: "database", label: "Data Store" },
@@ -519,6 +530,22 @@ export default function ArchitectureVisualizationPage() {
                   <span>Category</span>
                   <span className="font-semibold text-cyan-300 uppercase">{selectedNode.data.category}</span>
                 </div>
+                {selectedNode.data.package_path && (
+                  <div className="flex justify-between gap-3 py-2 border-b border-border/50 text-gray-400">
+                    <span className="shrink-0">Workspace Path</span>
+                    <span className="font-mono text-teal-300 text-right break-all">
+                      {selectedNode.data.package_path}
+                    </span>
+                  </div>
+                )}
+                {selectedNode.data.entrypoint && (
+                  <div className="flex justify-between gap-3 py-2 border-b border-border/50 text-gray-400">
+                    <span className="shrink-0">Entrypoint</span>
+                    <span className="font-mono text-gray-200 text-right break-all">
+                      {selectedNode.data.entrypoint}
+                    </span>
+                  </div>
+                )}
                 {selectedNode.data.confidence && (
                   <div className="flex justify-between py-2 border-b border-border/50 text-gray-400">
                     <span>Confidence</span>
@@ -550,6 +577,25 @@ export default function ArchitectureVisualizationPage() {
                         className="text-[11px] px-2.5 py-1 rounded-lg bg-gray-900/90 text-cyan-200 border border-border font-mono"
                       >
                         {tech}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Package Dependencies (Monorepo Workspaces) */}
+              {selectedNode.data.dependencies && selectedNode.data.dependencies.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
+                    Package Dependencies ({selectedNode.data.dependencies.length})
+                  </h4>
+                  <div className="flex flex-wrap gap-1.5">
+                    {selectedNode.data.dependencies.map((dep) => (
+                      <span
+                        key={dep}
+                        className="text-[11px] px-2 py-0.5 rounded-md bg-gray-900/80 text-teal-200 border border-teal-500/30 font-mono"
+                      >
+                        {dep}
                       </span>
                     ))}
                   </div>

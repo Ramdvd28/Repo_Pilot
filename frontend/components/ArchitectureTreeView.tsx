@@ -13,6 +13,7 @@ import {
   Github,
   Layers,
   Layout,
+  Package,
   Server,
   Sparkles,
 } from "lucide-react";
@@ -39,6 +40,7 @@ const CATEGORY_ICONS: Record<string, React.ComponentType<{ className?: string }>
   database: Database,
   ai: Sparkles,
   external: Github,
+  package: Package,
   module: Folder,
 };
 
@@ -211,6 +213,11 @@ export function ArchitectureTreeView({
                               <IconComp className="w-4 h-4 text-cyan-400 shrink-0" />
                               <span className="text-xs font-semibold text-white break-words">
                                 {formatArchNodeLabel(node.data.label)}
+                                {node.data.package_path && (
+                                  <span className="ml-2 text-[10px] font-mono text-gray-400 font-normal">
+                                    ({node.data.package_path})
+                                  </span>
+                                )}
                               </span>
                             </button>
                           </div>

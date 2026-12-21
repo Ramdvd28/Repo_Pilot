@@ -564,8 +564,12 @@ def test_monorepo_structure_detection(tmp_path):
     res = analyzer.analyze_repository(repo_dir, "mono")
 
     assert res["repository_type"] == "monorepo"
-    node_ids = {n["id"] for n in res["nodes"]}
-    assert {"node-entry", "node-frontend", "node-backend", "node-mod-apps"}.issubset(node_ids)
+    assert res["analysis_version"] == 4
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+    assert {"node-entry", "node-pkg-apps-web", "node-pkg-apps-api"}.issubset(node_by_id.keys())
+    assert "node-mod-apps" not in node_by_id  # Preserves individual workspace boundaries
+    assert "Next.js" in node_by_id["node-pkg-apps-web"]["data"]["technologies"]
+    assert "FastAPI" in node_by_id["node-pkg-apps-api"]["data"]["technologies"]
 
 
 def test_no_recognizable_architecture_returns_honest_unknown(tmp_path):
@@ -906,3 +910,214 @@ def test_docker_compose_merges_equivalent_database_technology_and_preserves_orig
     assert "production_dependency" in node_db["data"]["evidence_origins"]
     assert "docker-compose.yml" in node_db["data"]["files"]
     assert "server.js" in node_db["data"]["files"]
+
+
+def test_npm_workspace_trpc_monorepo_preserves_packages_and_type_only_edges(tmp_path):
+    repo_dir = tmp_path / "trpc-mono"
+    (repo_dir / "packages" / "client" / "src").mkdir(parents=True)
+    (repo_dir / "packages" / "server" / "src").mkdir(parents=True)
+    (repo_dir / "tooling" / "typescript").mkdir(parents=True)
+
+    # Object workspace syntax + empty apps/* glob (must NOT invent fake apps node)
+    (repo_dir / "package.json").write_text(
+        json.dumps({"name": "acme", "workspaces": {"packages": ["packages/*", "tooling/*", "apps/*"]}})
+    )
+    (repo_dir / "tsconfig.base.json").write_text('{"compilerOptions": {"strict": true}}')
+
+    (repo_dir / "packages" / "client" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/client",
+                "main": "./dist/index.js",
+                "dependencies": {
+                    "@acme/server": "*",
+                    "@acme/tsconfig": "*",
+                    "@trpc/client": "^11.4.3",
+                },
+            }
+        )
+    )
+    (repo_dir / "packages" / "client" / "tsconfig.json").write_text(
+        json.dumps({"extends": "@acme/tsconfig/node24.json"})
+    )
+    (repo_dir / "packages" / "client" / "src" / "index.ts").write_text(
+        'import { createTRPCClient } from "@trpc/client";\n'
+        'import type { AppRouter } from "@acme/server";\n'
+        "export const client = createTRPCClient<AppRouter>({ links: [] });\n"
+    )
+
+    (repo_dir / "packages" / "server" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@acme/server",
+                "types": "./src/index.ts",
+                "dependencies": {
+                    "@acme/tsconfig": "*",
+                    "@trpc/server": "^11.4.3",
+                },
+            }
+        )
+    )
+    (repo_dir / "packages" / "server" / "tsconfig.json").write_text(
+        json.dumps({"extends": "@acme/tsconfig/node24.json"})
+    )
+    (repo_dir / "packages" / "server" / "src" / "index.ts").write_text(
+        'import { createHTTPServer } from "@trpc/server/adapters/standalone";\n'
+        "const server = createHTTPServer({ router: {} as any });\n"
+        "server.listen(3000);\n"
+        "export type AppRouter = typeof server;\n"
+    )
+
+    (repo_dir / "tooling" / "typescript" / "package.json").write_text(
+        json.dumps({"name": "@acme/tsconfig", "private": True, "files": ["*.json"]})
+    )
+    (repo_dir / "tooling" / "typescript" / "base.json").write_text('{"compilerOptions": {}}')
+    (repo_dir / "tooling" / "typescript" / "node24.json").write_text('{"extends": "./base.json"}')
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "examples-npm-monorepo")
+
+    assert res["repository_type"] == "monorepo"
+    assert res["analysis_version"] == 4
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+
+    # Separate package nodes; never collapsed into node-mod-packages; no fabricated UI or DB
+    assert "node-mod-packages" not in node_by_id
+    assert "node-mod-tooling" not in node_by_id
+    assert "node-frontend" not in node_by_id
+    assert "node-db" not in node_by_id
+    assert {
+        "node-entry",
+        "node-pkg-packages-client",
+        "node-pkg-packages-server",
+        "node-pkg-tooling-typescript",
+    } == set(node_by_id.keys())
+
+    client_data = node_by_id["node-pkg-packages-client"]["data"]
+    assert client_data["package_name"] == "@acme/client"
+    assert client_data["package_path"] == "packages/client"
+    assert client_data["entrypoint"] == "packages/client/src/index.ts"
+    assert "tRPC Client" in client_data["technologies"]
+
+    server_data = node_by_id["node-pkg-packages-server"]["data"]
+    assert server_data["package_name"] == "@acme/server"
+    assert server_data["package_path"] == "packages/server"
+    assert server_data["entrypoint"] == "packages/server/src/index.ts"
+    assert "tRPC Server" in server_data["technologies"]
+
+    cfg_data = node_by_id["node-pkg-tooling-typescript"]["data"]
+    assert cfg_data["package_name"] == "@acme/tsconfig"
+    assert "TypeScript Config" in cfg_data["technologies"]
+
+    edges_by_pair = {(e["source"], e["target"]): e for e in res["edges"]}
+    client_to_server = edges_by_pair[("node-pkg-packages-client", "node-pkg-packages-server")]
+    assert client_to_server["relationship_type"] == "type_only"
+
+    assert (
+        edges_by_pair[("node-pkg-packages-client", "node-pkg-tooling-typescript")][
+            "relationship_type"
+        ]
+        == "configuration"
+    )
+    assert (
+        edges_by_pair[("node-pkg-packages-server", "node-pkg-tooling-typescript")][
+            "relationship_type"
+        ]
+        == "configuration"
+    )
+
+
+def test_pnpm_nested_workspaces_relative_cross_imports_and_cycles(tmp_path):
+    repo_dir = tmp_path / "pnpm-nested"
+    (repo_dir / "packages" / "core" / "src").mkdir(parents=True)
+    (repo_dir / "packages" / "core" / "plugins" / "auth" / "src").mkdir(parents=True)
+    (repo_dir / "apps" / "api" / "src").mkdir(parents=True)
+
+    (repo_dir / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - 'packages/**'\n  - '!**/fixtures/**'\n"
+    )
+    (repo_dir / "packages" / "core" / "package.json").write_text(
+        json.dumps({"name": "@mono/core"})
+    )
+    # Circular dependency between core <-> auth plugin + relative cross-package import
+    (repo_dir / "packages" / "core" / "src" / "index.ts").write_text(
+        'import { authGuard } from "./../plugins/auth/src/index";\nexport const core = 1;\n'
+    )
+    (repo_dir / "packages" / "core" / "plugins" / "auth" / "package.json").write_text(
+        json.dumps({"name": "@mono/auth", "dependencies": {"@mono/core": "workspace:*"}})
+    )
+    (repo_dir / "packages" / "core" / "plugins" / "auth" / "src" / "index.ts").write_text(
+        'import { core } from "@mono/core";\nexport const authGuard = () => core;\n'
+    )
+    (repo_dir / "apps" / "api" / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "@mono/api",
+                "dependencies": {"express": "^4.19.0", "@mono/core": "workspace:*"},
+                "devDependencies": {"@mono/auth": "workspace:*"},
+            }
+        )
+    )
+    (repo_dir / "apps" / "api" / "src" / "server.ts").write_text(
+        'import express from "express";\n'
+        'import { core } from "@mono/core";\n'
+        "const app = express();\napp.listen(4000);\n"
+    )
+
+    analyzer = ArchitectureAnalyzer()
+    res = analyzer.analyze_repository(repo_dir, "pnpm-nested")
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+
+    assert "node-pkg-packages-core" in node_by_id
+    assert "node-pkg-packages-core-plugins-auth" in node_by_id
+    assert "node-pkg-apps-api" in node_by_id
+    assert "pnpm Workspaces" in node_by_id["node-entry"]["data"]["technologies"]
+
+    # Nested boundary: auth files do NOT leak into core files
+    assert (
+        "packages/core/plugins/auth/src/index.ts"
+        not in node_by_id["node-pkg-packages-core"]["data"]["files"]
+    )
+    assert (
+        "packages/core/plugins/auth/src/index.ts"
+        in node_by_id["node-pkg-packages-core-plugins-auth"]["data"]["files"]
+    )
+
+    edges_by_pair = {(e["source"], e["target"]): e for e in res["edges"]}
+    assert edges_by_pair[("node-pkg-packages-core", "node-pkg-packages-core-plugins-auth")]["relationship_type"] == "runtime"
+    assert edges_by_pair[("node-pkg-packages-core-plugins-auth", "node-pkg-packages-core")]["relationship_type"] == "runtime"
+    assert edges_by_pair[("node-pkg-apps-api", "node-pkg-packages-core")]["relationship_type"] == "runtime"
+    assert edges_by_pair[("node-pkg-apps-api", "node-pkg-packages-core-plugins-auth")]["relationship_type"] == "development"
+
+
+def test_go_work_and_python_uv_workspaces_discovered(tmp_path):
+    go_dir = tmp_path / "go-mono"
+    (go_dir / "cmd" / "api").mkdir(parents=True)
+    (go_dir / "pkg" / "store").mkdir(parents=True)
+    (go_dir / "go.work").write_text("go 1.22\nuse (\n  ./cmd/api\n  ./pkg/store\n)\n")
+    (go_dir / "cmd" / "api" / "go.mod").write_text("module example.com/api\n")
+    (go_dir / "cmd" / "api" / "main.go").write_text('package main\nimport "example.com/store"\nfunc main() {}\n')
+    (go_dir / "pkg" / "store" / "go.mod").write_text("module example.com/store\n")
+    (go_dir / "pkg" / "store" / "db.go").write_text("package store\n")
+
+    analyzer = ArchitectureAnalyzer()
+    go_res = analyzer.analyze_repository(go_dir, "go-mono")
+    go_ids = {n["id"] for n in go_res["nodes"]}
+    assert {"node-entry", "node-pkg-cmd-api", "node-pkg-pkg-store"}.issubset(go_ids)
+    go_edges = {(e["source"], e["target"]): e for e in go_res["edges"]}
+    assert go_edges[("node-pkg-cmd-api", "node-pkg-pkg-store")]["relationship_type"] == "runtime"
+
+    py_dir = tmp_path / "uv-mono"
+    (py_dir / "libs" / "shared").mkdir(parents=True)
+    (py_dir / "services" / "worker").mkdir(parents=True)
+    (py_dir / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["libs/*", "services/*"]\n')
+    (py_dir / "libs" / "shared" / "pyproject.toml").write_text('[project]\nname = "shared_lib"\n')
+    (py_dir / "libs" / "shared" / "util.py").write_text("def ok(): return True\n")
+    (py_dir / "services" / "worker" / "pyproject.toml").write_text('[project]\nname = "worker_svc"\ndependencies = ["shared_lib"]\n')
+    (py_dir / "services" / "worker" / "main.py").write_text("import shared_lib\n")
+
+    py_res = analyzer.analyze_repository(py_dir, "uv-mono")
+    py_ids = {n["id"] for n in py_res["nodes"]}
+    assert {"node-entry", "node-pkg-libs-shared", "node-pkg-services-worker"}.issubset(py_ids)
+    py_edges = {(e["source"], e["target"]): e for e in py_res["edges"]}
+    assert py_edges[("node-pkg-services-worker", "node-pkg-libs-shared")]["relationship_type"] == "runtime"

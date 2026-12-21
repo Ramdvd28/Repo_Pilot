@@ -62,6 +62,12 @@ const SVG_CATEGORY_PALETTE: Record<
     badgeText: "#fcd34d",
     badgeBorder: "#b45309",
   },
+  package: {
+    border: "#14b8a6",
+    badgeBg: "#042f2e",
+    badgeText: "#5eead4",
+    badgeBorder: "#0f766e",
+  },
   module: {
     border: "#475569",
     badgeBg: "#1e293b",
@@ -295,14 +301,30 @@ export function buildArchitectureSvg({
   for (const edge of edges) {
     const route = routes.get(edge.id);
     if (!route || !route.pathD) continue;
-    const isInferred = edge.relationship_type === "inferred";
+    const relType = edge.relationship_type || "verified";
+    const dashAttr =
+      relType === "type_only"
+        ? ' stroke-dasharray="3 4"'
+        : relType === "configuration"
+          ? ' stroke-dasharray="8 4 2 4"'
+          : relType === "development"
+            ? ' stroke-dasharray="4 4"'
+            : relType === "inferred"
+              ? ' stroke-dasharray="6 4"'
+              : "";
+    const edgeColor =
+      relType === "type_only"
+        ? "#38bdf8"
+        : relType === "configuration"
+          ? "#a78bfa"
+          : relType === "development"
+            ? "#64748b"
+            : "#94a3b8";
 
     edgeSvgParts.push(
       `<path d="${escapeXml(
         route.pathD
-      )}" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"${
-        isInferred ? ' stroke-dasharray="6 4"' : ""
-      } marker-end="url(#arch-arrow)" />`
+      )}" fill="none" stroke="${edgeColor}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"${dashAttr} marker-end="url(#arch-arrow)" />`
     );
 
     if (route.labelText) {
@@ -348,8 +370,16 @@ export function buildArchitectureSvg({
       )
       .join("");
 
+    const pathMarkup = meta.packagePath
+      ? `<text x="14" y="${Math.round(28 + meta.titleLines.length * 17)}" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">${escapeXml(
+          meta.packagePath
+        )}</text>`
+      : "";
+
     const chipParts: string[] = [];
-    const techStartY = Math.round(14 + Math.max(24, meta.titleLines.length * 17) + 12);
+    const techStartY = Math.round(
+      14 + Math.max(24, meta.titleLines.length * 17) + (meta.packagePath ? 18 : 0) + 12
+    );
 
     if (meta.techRows.length > 0) {
       meta.techRows.forEach((row, rowIdx) => {
@@ -390,6 +420,7 @@ export function buildArchitectureSvg({
           catText
         )}</text>` +
         titleMarkup +
+        pathMarkup +
         chipParts.join("") +
         `</g>`
     );

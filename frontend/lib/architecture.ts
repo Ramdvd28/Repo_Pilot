@@ -198,6 +198,12 @@ export function buildArchitectureTree(
       categories: new Set(["core"]),
     },
     {
+      id: "group-packages",
+      title: "Workspace Packages",
+      subtitle: "Evidenced monorepo packages & shared configuration units",
+      categories: new Set(["package"]),
+    },
+    {
       id: "group-layers",
       title: "Evidenced Architecture Layers",
       subtitle: "Frontend, backend, persistence, AI, and external integrations",
