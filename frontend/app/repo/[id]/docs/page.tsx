@@ -144,7 +144,13 @@ export default function TechnicalDocsPage() {
 
   const handleDownloadReadme = () => {
     if (!docs?.documentation) return;
-    const content = prepareReadmeExportContent(docs.documentation);
+    const content = prepareReadmeExportContent(docs.documentation, {
+      owner: repo?.owner,
+      name: repo?.name,
+      defaultBranch: repo?.default_branch,
+      commitSha: docs.commit_sha,
+      sources: docs.sources || [],
+    });
     const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");

@@ -29,7 +29,7 @@ from app.analyzers.architecture_analyzer import (
 
 MAX_EVIDENCE_CHARS = 24000
 MAX_FILE_EXCERPT_CHARS = 3500
-MAX_SOURCES_RETURNED = 40
+MAX_SOURCES_RETURNED = 60
 
 SENSITIVE_BASENAMES = {
     ".env",
@@ -314,6 +314,7 @@ class DocEvidenceBundle:
     sections: List[Dict[str, str]] = field(default_factory=list)
     evidence_excerpts: List[Dict[str, Any]] = field(default_factory=list)
     sources: List[Dict[str, Any]] = field(default_factory=list)
+    evidence_registry: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class DocFactExtractor:
@@ -384,7 +385,7 @@ class DocFactExtractor:
         facts["total_indexed_files"] = total_indexed_files if total_indexed_files is not None else len(files)
 
         sections = self.build_section_plan(repo_type=repo_type, facts=facts)
-        excerpts, sources = self._select_evidence_excerpts_and_sources(
+        excerpts, sources, evidence_registry = self._select_evidence_excerpts_and_sources(
             files=safe_files,
             facts=facts,
             arch_graph=arch_graph,
@@ -403,6 +404,7 @@ class DocFactExtractor:
             sections=sections,
             evidence_excerpts=excerpts,
             sources=sources,
+            evidence_registry=evidence_registry,
         )
 
     def _extract_facts(
@@ -425,11 +427,13 @@ class DocFactExtractor:
         entry_scripts: Dict[str, str] = {}
         install_commands: List[str] = []
         test_commands: List[str] = []
+        test_command_details: List[Dict[str, Any]] = []
         test_config: Dict[str, Any] = {}
         env_variables: List[str] = []
         deployment_files: List[str] = []
         contribution_files: List[str] = []
         doc_files: List[str] = []
+        doc_examples: List[Dict[str, Any]] = []
         test_files: List[str] = []
 
         public_classes: List[Dict[str, Any]] = []
@@ -463,6 +467,17 @@ class DocFactExtractor:
 
             if base in {"contributing.md", "contributing.rst", ".pre-commit-config.yaml", ".editorconfig"}:
                 contribution_files.append(fp)
+                if content:
+                    tot = len(content.splitlines()) or 1
+                    manifest_spans.append({
+                        "file_path": fp,
+                        "start_line": 1,
+                        "end_line": min(tot, 40),
+                        "symbol_name": base,
+                        "fact_type": "contribution",
+                        "keywords": [base.lower(), "contributing", "pre-commit", "ruff", "format"],
+                        "snippet": content[:220].strip(),
+                    })
 
             if base.startswith("readme") or any(p in DOC_DIR_NAMES for p in parts[:-1]) or lower.endswith((".md", ".rst")):
                 doc_files.append(fp)
@@ -471,6 +486,13 @@ class DocFactExtractor:
                         cmd = " ".join(match.split()).strip()
                         if cmd and not any(tok in cmd for tok in ("<", "...")):
                             install_commands.append(cmd)
+                    if base.startswith("readme"):
+                        self._extract_readme_spans(
+                            fp=fp,
+                            content=content,
+                            manifest_spans=manifest_spans,
+                            doc_examples=doc_examples,
+                        )
 
             if origin == ORIGIN_TESTS_FIXTURES:
                 test_files.append(fp)
@@ -502,16 +524,42 @@ class DocFactExtractor:
                                 "start_line": span[0],
                                 "end_line": span[1],
                                 "symbol_name": "requires-python",
+                                "fact_type": "runtime_requirement",
+                                "keywords": ["requires-python", "python", str(project["requires-python"]).lstrip("><=~! "), fp.lower()],
                                 "snippet": f"requires-python = {project['requires-python']!r}",
                             })
                     for dep in project.get("dependencies") or []:
                         if isinstance(dep, str):
                             runtime_dependencies.append(dep)
+                    if project.get("dependencies"):
+                        span = _find_text_line_span(content, r"^\s*dependencies\s*=")
+                        if span:
+                            manifest_spans.append({
+                                "file_path": fp,
+                                "start_line": span[0],
+                                "end_line": span[1],
+                                "symbol_name": "project.dependencies",
+                                "fact_type": "runtime_dependency",
+                                "keywords": ["dependencies", "runtime", *(str(d).split()[0].lower() for d in (project.get("dependencies") or [])[:8])],
+                                "snippet": ", ".join(str(d) for d in (project.get("dependencies") or [])[:6]),
+                            })
                     opt_deps = project.get("optional-dependencies") or {}
                     if isinstance(opt_deps, dict):
                         for grp, items in opt_deps.items():
                             if isinstance(items, list):
                                 optional_extras[str(grp)] = [str(x) for x in items if isinstance(x, str)]
+                        if optional_extras:
+                            span = _find_text_line_span(content, r"^\s*\[project\.optional-dependencies\]")
+                            if span:
+                                manifest_spans.append({
+                                    "file_path": fp,
+                                    "start_line": span[0],
+                                    "end_line": span[1],
+                                    "symbol_name": "[project.optional-dependencies]",
+                                    "fact_type": "optional_extra",
+                                    "keywords": ["optional-dependencies", "extras", *(str(k).lower() for k in optional_extras.keys())],
+                                    "snippet": ", ".join(list(optional_extras.keys())[:6]),
+                                })
                     scripts = project.get("scripts") or {}
                     if isinstance(scripts, dict):
                         for k, v in scripts.items():
@@ -529,45 +577,135 @@ class DocFactExtractor:
                                 elif isinstance(item, dict) and "include-group" in item:
                                     parsed_items.append(f"[include-group: {item['include-group']}]")
                             dependency_groups[str(grp)] = parsed_items
-                    span = _find_text_line_span(content, r"^\s*\[dependency-groups\]")
+                            gspan = _find_text_line_span(content, rf"^\s*{re.escape(str(grp))}\s*=\s*\[", max_span=12)
+                            if gspan:
+                                manifest_spans.append({
+                                    "file_path": fp,
+                                    "start_line": gspan[0],
+                                    "end_line": gspan[1],
+                                    "symbol_name": f"[dependency-groups].{grp}",
+                                    "fact_type": "dependency_group",
+                                    "keywords": ["dependency-groups", str(grp).lower(), *(p.split(";")[0].strip().lower() for p in parsed_items[:6])],
+                                    "snippet": f"{grp} = {parsed_items}",
+                                })
+                    span = _find_text_line_span(content, r"^\s*\[dependency-groups\]", max_span=40)
                     if span:
                         manifest_spans.append({
                             "file_path": fp,
                             "start_line": span[0],
                             "end_line": span[1],
                             "symbol_name": "[dependency-groups]",
+                            "fact_type": "dependency_group",
+                            "keywords": ["dependency-groups", *(str(k).lower() for k in dependency_groups.keys())],
                             "snippet": ", ".join(list(dependency_groups.keys())[:6]),
                         })
 
                 bs = py_data.get("build-system") if isinstance(py_data, dict) else None
                 if isinstance(bs, dict):
+                    bs_span = _find_text_line_span(content, r"^\s*\[build-system\]", max_span=10)
                     build_system = {
                         "requires": [str(x) for x in bs.get("requires", []) if isinstance(x, str)],
                         "build_backend": bs.get("build-backend"),
                         "file": fp,
+                        "start_line": bs_span[0] if bs_span else 1,
+                        "end_line": bs_span[1] if bs_span else 1,
                     }
+                    if bs_span:
+                        manifest_spans.append({
+                            "file_path": fp,
+                            "start_line": bs_span[0],
+                            "end_line": bs_span[1],
+                            "symbol_name": "[build-system]",
+                            "fact_type": "build_system",
+                            "keywords": ["build-system", "build-backend", str(bs.get("build-backend") or "").lower(), *(str(r).lower() for r in build_system["requires"][:3])],
+                            "snippet": f"requires = {build_system['requires']}, build-backend = {build_system['build_backend']!r}",
+                        })
 
                 tool = py_data.get("tool") if isinstance(py_data, dict) else {}
                 if isinstance(tool, dict):
                     pytest_ini = tool.get("pytest", {}).get("ini_options") if isinstance(tool.get("pytest"), dict) else None
                     if isinstance(pytest_ini, dict):
+                        p_span = _find_text_line_span(content, r"^\s*\[tool\.pytest\.ini_options\]", max_span=15)
                         test_config["pytest_ini_options"] = {
                             "file": fp,
                             "testpaths": pytest_ini.get("testpaths"),
+                            "start_line": p_span[0] if p_span else 1,
+                            "end_line": p_span[1] if p_span else 1,
                         }
+                        if p_span:
+                            manifest_spans.append({
+                                "file_path": fp,
+                                "start_line": p_span[0],
+                                "end_line": p_span[1],
+                                "symbol_name": "[tool.pytest.ini_options]",
+                                "fact_type": "test_config",
+                                "keywords": ["pytest", "testpaths", "ini_options", "testing"],
+                                "snippet": f"testpaths = {pytest_ini.get('testpaths')}",
+                            })
                     tox_cfg = tool.get("tox")
                     if isinstance(tox_cfg, dict):
+                        tox_span = _find_text_line_span(content, r"^\s*\[tool\.tox\.env_run_base\]", max_span=20)
                         env_run_base = tox_cfg.get("env_run_base")
                         if isinstance(env_run_base, dict) and isinstance(env_run_base.get("commands"), list):
                             for cmd_row in env_run_base["commands"]:
                                 if isinstance(cmd_row, list):
                                     str_parts = [str(p) for p in cmd_row if isinstance(p, str)]
                                     if str_parts:
-                                        test_commands.append(f"{' '.join(str_parts)} ({fp} [tool.tox])")
+                                        raw_cmd = " ".join(str_parts)
+                                        placeholders = re.findall(r"\{([A-Za-z0-9_]+)\}", raw_cmd)
+                                        is_template = bool(placeholders)
+                                        label_cmd = (
+                                            f"`{raw_cmd}` — tox runner template in `{fp}` `[tool.tox]` (uses tox placeholder {', '.join('`{' + p + '}`' for p in placeholders)}; invoke via `tox` rather than running directly in shell)"
+                                            if is_template
+                                            else f"`{raw_cmd}` ({fp} [tool.tox])"
+                                        )
+                                        test_commands.append(label_cmd)
+                                        test_command_details.append({
+                                            "command": raw_cmd,
+                                            "formatted": label_cmd,
+                                            "runner": "tox",
+                                            "is_template": is_template,
+                                            "placeholders": placeholders,
+                                            "file_path": fp,
+                                            "start_line": tox_span[0] if tox_span else 1,
+                                            "end_line": tox_span[1] if tox_span else 1,
+                                        })
+                        if tox_span:
+                            manifest_spans.append({
+                                "file_path": fp,
+                                "start_line": tox_span[0],
+                                "end_line": tox_span[1],
+                                "symbol_name": "[tool.tox.env_run_base]",
+                                "fact_type": "test_command",
+                                "keywords": ["tox", "pytest", "env_tmp_dir", "testing", "command"],
+                                "snippet": f"[tool.tox.env_run_base] commands ({fp})",
+                            })
                     if "ruff" in tool:
                         contribution_files.append(f"{fp} [tool.ruff]")
+                        r_span = _find_text_line_span(content, r"^\s*\[tool\.ruff\]", max_span=15)
+                        if r_span:
+                            manifest_spans.append({
+                                "file_path": fp,
+                                "start_line": r_span[0],
+                                "end_line": r_span[1],
+                                "symbol_name": "[tool.ruff]",
+                                "fact_type": "contribution",
+                                "keywords": ["ruff", "lint", "format", "contributing"],
+                                "snippet": f"[tool.ruff] configuration ({fp})",
+                            })
                     if "mypy" in tool:
                         contribution_files.append(f"{fp} [tool.mypy]")
+                        m_span = _find_text_line_span(content, r"^\s*\[tool\.mypy\]", max_span=12)
+                        if m_span:
+                            manifest_spans.append({
+                                "file_path": fp,
+                                "start_line": m_span[0],
+                                "end_line": m_span[1],
+                                "symbol_name": "[tool.mypy]",
+                                "fact_type": "contribution",
+                                "keywords": ["mypy", "typing", "strict", "contributing"],
+                                "snippet": f"[tool.mypy] configuration ({fp})",
+                            })
                     poetry = tool.get("poetry")
                     if isinstance(poetry, dict):
                         deps = poetry.get("dependencies") or {}
@@ -701,10 +839,31 @@ class DocFactExtractor:
                 m = re.search(r"python:\s*['\"]?([0-9.]+)['\"]?", content)
                 if m:
                     runtime_requirements.append(f"Docs build Python {m.group(1)} ({fp})")
+                    rtd_span = _find_text_line_span(content, r"python:\s*")
+                    if rtd_span:
+                        manifest_spans.append({
+                            "file_path": fp,
+                            "start_line": rtd_span[0],
+                            "end_line": rtd_span[1],
+                            "symbol_name": "readthedocs.python",
+                            "fact_type": "runtime_requirement",
+                            "keywords": ["readthedocs", "python", m.group(1), "docs"],
+                            "snippet": f"python: {m.group(1)}",
+                        })
             elif base == "dockerfile" and content:
-                for line in content.splitlines():
+                for ln_idx, line in enumerate(content.splitlines(), start=1):
                     if line.strip().upper().startswith("FROM "):
-                        runtime_requirements.append(f"Docker base: `{line.strip()[5:].strip()}` ({fp})")
+                        img = line.strip()[5:].strip()
+                        runtime_requirements.append(f"Docker base: `{img}` ({fp})")
+                        manifest_spans.append({
+                            "file_path": fp,
+                            "start_line": ln_idx,
+                            "end_line": ln_idx,
+                            "symbol_name": "Dockerfile.FROM",
+                            "fact_type": "deployment",
+                            "keywords": ["docker", "from", img.lower()],
+                            "snippet": line.strip(),
+                        })
 
             # Parse C source files referenced by extensions or present in production source
             elif lower.endswith((".c", ".h")) and origin == "production_source" and content:
@@ -796,6 +955,7 @@ class DocFactExtractor:
             "install_commands": _dedupe_str_list(install_commands, limit=12),
             "install_commands_documented": bool(install_commands),
             "test_commands": _dedupe_str_list(test_commands, limit=12),
+            "test_command_details": test_command_details[:12],
             "test_config": test_config,
             "test_file_count": len(test_files),
             "test_files_sample": sorted(test_files)[:12],
@@ -804,6 +964,7 @@ class DocFactExtractor:
             "deployment_files": _dedupe_str_list(deployment_files, limit=12),
             "contribution_files": _dedupe_str_list(contribution_files, limit=12),
             "doc_files": _dedupe_str_list(doc_files, limit=15),
+            "doc_examples": doc_examples[:6],
             "env_variables": _dedupe_str_list(env_variables, limit=25),
             "public_classes": public_classes[:25],
             "public_functions": public_functions[:35],
@@ -815,8 +976,112 @@ class DocFactExtractor:
             "workspace_packages": workspace_packages[:20],
             "inter_package_edges": inter_package_edges[:40],
             "architecture_components": components_summary[:20],
-            "manifest_spans": manifest_spans[:15],
+            "manifest_spans": manifest_spans[:35],
         }
+
+    @staticmethod
+    def _extract_readme_spans(
+        fp: str,
+        content: str,
+        manifest_spans: List[Dict[str, Any]],
+        doc_examples: List[Dict[str, Any]],
+    ) -> None:
+        lines = content.replace("\r\n", "\n").splitlines()
+        if not lines:
+            return
+
+        # 1. Overview / intro paragraph lines before first ## heading
+        intro_start = None
+        intro_end = None
+        in_fence = False
+        for i, ln in enumerate(lines, start=1):
+            st = ln.strip()
+            if st.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            if st.startswith("## "):
+                break
+            if st and not st.startswith(("<div", "# ")):
+                if intro_start is None:
+                    intro_start = i
+                intro_end = i
+        if intro_start and intro_end:
+            intro_txt = " ".join(ln.strip() for ln in lines[intro_start - 1 : intro_end] if ln.strip())
+            manifest_spans.append({
+                "file_path": fp,
+                "start_line": intro_start,
+                "end_line": intro_end,
+                "symbol_name": "README Overview",
+                "fact_type": "doc_section",
+                "keywords": ["overview", "readme", *(w.lower() for w in re.findall(r"[A-Za-z0-9_]{3,}", intro_txt)[:12])],
+                "snippet": intro_txt[:220],
+            })
+
+        # 2. Fenced code / pycon examples preserved verbatim with exact start-end lines
+        fence_start = None
+        fence_lang = ""
+        for i, ln in enumerate(lines, start=1):
+            st = ln.strip()
+            if st.startswith("```"):
+                if fence_start is None:
+                    fence_start = i
+                    fence_lang = st[3:].strip()
+                else:
+                    code_body = "\n".join(lines[fence_start - 1 : i])
+                    doc_examples.append({
+                        "file_path": fp,
+                        "start_line": fence_start,
+                        "end_line": i,
+                        "language": fence_lang or "text",
+                        "code": code_body[:1200],
+                    })
+                    manifest_spans.append({
+                        "file_path": fp,
+                        "start_line": fence_start,
+                        "end_line": i,
+                        "symbol_name": "README Example",
+                        "fact_type": "doc_example",
+                        "keywords": ["example", "examples", "usage", *(w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", code_body)[:12])],
+                        "snippet": code_body[:220],
+                    })
+                    fence_start = None
+                    fence_lang = ""
+
+        # 3. Other ## sections (e.g. Contributing, License, Purpose)
+        sec_title = None
+        sec_start = None
+        for i, ln in enumerate(lines, start=1):
+            st = ln.strip()
+            m_h2 = re.match(r"^##\s+(.+)$", st)
+            if m_h2:
+                if sec_title and sec_start and "example" not in sec_title.lower():
+                    body = " ".join(l.strip() for l in lines[sec_start - 1 : i - 1] if l.strip())
+                    if body:
+                        manifest_spans.append({
+                            "file_path": fp,
+                            "start_line": sec_start,
+                            "end_line": max(sec_start, i - 1),
+                            "symbol_name": f"README: {sec_title}",
+                            "fact_type": "doc_section",
+                            "keywords": ["readme", sec_title.lower(), *(w.lower() for w in re.findall(r"[A-Za-z_]{3,}", body)[:8])],
+                            "snippet": body[:220],
+                        })
+                sec_title = m_h2.group(1).strip()
+                sec_start = i
+        if sec_title and sec_start and "example" not in sec_title.lower():
+            body = " ".join(l.strip() for l in lines[sec_start - 1 :] if l.strip())
+            if body:
+                manifest_spans.append({
+                    "file_path": fp,
+                    "start_line": sec_start,
+                    "end_line": len(lines),
+                    "symbol_name": f"README: {sec_title}",
+                    "fact_type": "doc_section",
+                    "keywords": ["readme", sec_title.lower(), *(w.lower() for w in re.findall(r"[A-Za-z_]{3,}", body)[:8])],
+                    "snippet": body[:220],
+                })
 
     def _extract_setup_py_ast(
         self,
@@ -1266,115 +1531,193 @@ class DocFactExtractor:
         files: List[Dict[str, Any]],
         facts: Dict[str, Any],
         arch_graph: Dict[str, Any],
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
         ordered = sorted(files, key=lambda f: self._file_priority_score(f, facts))
         lang_by_path = {f["file_path"]: f.get("language") or "Unknown" for f in files}
         excerpts: List[Dict[str, Any]] = []
-        sources: List[Dict[str, Any]] = []
-        seen_source_keys: Set[Tuple[str, int, int]] = set()
+        evidence_registry: List[Dict[str, Any]] = []
+        seen_keys: Set[Tuple[str, int, int, str]] = set()
         files_with_specific_sources: Set[str] = set()
         used_chars = 0
 
-        def _add_source(
+        def _register_evidence(
             fp: str,
             s_line: int,
             e_line: int,
             symbol_name: Optional[str],
             snippet: str,
-        ) -> None:
-            key = (fp, int(s_line), int(e_line))
-            if key in seen_source_keys or len(sources) >= MAX_SOURCES_RETURNED:
-                return
-            seen_source_keys.add(key)
+            fact_type: str = "code_span",
+            keywords: Optional[List[str]] = None,
+        ) -> Optional[str]:
+            s_i = max(1, int(s_line or 1))
+            e_i = max(s_i, int(e_line or s_i))
+            sym_clean = (symbol_name or "").strip() or None
+            key = (fp, s_i, e_i, sym_clean or fact_type)
+            if key in seen_keys:
+                return None
+            seen_keys.add(key)
             files_with_specific_sources.add(fp)
-            sources.append({
+
+            ev_num = len(evidence_registry) + 1
+            ev_id = f"E{ev_num}"
+            raw_key = f"{fp}|{s_i}|{e_i}|{fact_type}|{sym_clean or ''}"
+            ev_key = hashlib.sha256(raw_key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+            kw_set: List[str] = []
+            seen_kw: Set[str] = set()
+            base_tokens = [fp.lower(), posixpath.basename(fp).lower()]
+            if sym_clean:
+                base_tokens.extend(re.findall(r"[A-Za-z0-9_.-]+", sym_clean.lower()))
+            for tok in (keywords or []) + base_tokens:
+                clean_tok = (tok or "").strip().lower()
+                if clean_tok and clean_tok not in seen_kw:
+                    seen_kw.add(clean_tok)
+                    kw_set.append(clean_tok)
+
+            evidence_registry.append({
+                "evidence_id": ev_id,
+                "evidence_key": ev_key,
+                "fact_type": fact_type,
                 "file_path": fp,
-                "start_line": int(s_line),
-                "end_line": int(e_line),
+                "start_line": s_i,
+                "end_line": e_i,
                 "language": lang_by_path.get(fp),
-                "symbol_name": symbol_name,
+                "symbol_name": sym_clean,
+                "claim_summary": f"{fact_type}: {sym_clean or posixpath.basename(fp)} ({fp} lines {s_i}-{e_i})",
+                "keywords": kw_set,
                 "snippet": (snippet or "")[:250].strip(),
             })
+            return ev_id
 
-        # 1. Prioritize exact verified symbol, route, model, extension, and manifest spans
+        # 1. Prioritize exact verified manifest, doc, route, DB, class/method, function, extension spans
         for mspan in facts.get("manifest_spans", []):
-            _add_source(
+            ev_id = _register_evidence(
                 mspan["file_path"],
                 mspan.get("start_line") or 1,
                 mspan.get("end_line") or 1,
                 mspan.get("symbol_name"),
                 mspan.get("snippet") or "",
+                fact_type=mspan.get("fact_type") or "manifest_config",
+                keywords=mspan.get("keywords"),
             )
+            if ev_id:
+                mspan["evidence_id"] = ev_id
 
         for route in facts.get("api_routes", []):
             if route.get("file_path"):
-                _add_source(
+                ev_id = _register_evidence(
                     route["file_path"],
                     route.get("start_line") or 1,
                     route.get("end_line") or 1,
                     f"{route.get('method', '')} {route.get('path', '')}".strip(),
-                    route.get("handler") or "",
+                    route.get("handler") or f"{route.get('method', '')} {route.get('path', '')}",
+                    fact_type="api_route",
+                    keywords=[str(route.get("method", "")).lower(), str(route.get("path", "")).lower(), str(route.get("handler") or "").lower()],
                 )
+                if ev_id:
+                    route["evidence_id"] = ev_id
 
         for model in facts.get("database_models", []):
             if model.get("file_path"):
-                _add_source(
+                ev_id = _register_evidence(
                     model["file_path"],
                     model.get("start_line") or 1,
                     model.get("end_line") or 1,
                     model.get("name"),
                     model.get("framework") or "",
+                    fact_type="database_model",
+                    keywords=[str(model.get("name") or "").lower(), str(model.get("framework") or "").lower(), "database", "model"],
                 )
+                if ev_id:
+                    model["evidence_id"] = ev_id
 
         for cls in facts.get("public_classes", []):
             if cls.get("file_path"):
-                _add_source(
+                ev_id = _register_evidence(
                     cls["file_path"],
                     cls.get("start_line") or 1,
                     cls.get("end_line") or 1,
                     cls.get("name"),
                     cls.get("docstring") or f"class {cls.get('name')}",
+                    fact_type="class",
+                    keywords=[cls["name"].lower(), "class"],
                 )
-                for m in cls.get("methods", [])[:6]:
-                    _add_source(
+                if ev_id:
+                    cls["evidence_id"] = ev_id
+                for m in cls.get("methods", []):
+                    m_id = _register_evidence(
                         m["file_path"],
                         m.get("start_line") or 1,
                         m.get("end_line") or 1,
                         f"{cls['name']}.{m['name']}",
                         m.get("signature") or "",
+                        fact_type="method",
+                        keywords=[cls["name"].lower(), m["name"].lower(), f"{cls['name']}.{m['name']}".lower(), "method"],
                     )
+                    if m_id:
+                        m["evidence_id"] = m_id
 
-        for fn in facts.get("public_functions", []) + facts.get("js_exports", []):
+        for fn in facts.get("public_functions", []):
             if fn.get("file_path"):
-                _add_source(
+                ev_id = _register_evidence(
                     fn["file_path"],
                     fn.get("start_line") or 1,
                     fn.get("end_line") or 1,
                     fn.get("name"),
                     fn.get("signature") or "",
+                    fact_type="function",
+                    keywords=[fn["name"].lower(), "function"],
                 )
+                if ev_id:
+                    fn["evidence_id"] = ev_id
+
+        for exp in facts.get("js_exports", []):
+            if exp.get("file_path"):
+                ev_id = _register_evidence(
+                    exp["file_path"],
+                    exp.get("start_line") or 1,
+                    exp.get("end_line") or 1,
+                    exp.get("name"),
+                    exp.get("signature") or "",
+                    fact_type="js_export",
+                    keywords=[exp["name"].lower(), str(exp.get("kind") or "export").lower()],
+                )
+                if ev_id:
+                    exp["evidence_id"] = ev_id
 
         for ext in facts.get("c_extensions", []):
             fp_ext = ext.get("defined_in") or ext.get("file_path")
             if fp_ext:
-                _add_source(
+                ev_id = _register_evidence(
                     fp_ext,
                     ext.get("start_line") or 1,
                     ext.get("end_line") or ext.get("total_lines") or 1,
                     ext.get("extension_name") or posixpath.basename(fp_ext),
                     ", ".join(ext.get("macros") or ext.get("sources") or []),
+                    fact_type="c_extension",
+                    keywords=["c_extension", "_speedups", *(m.lower() for m in (ext.get("macros") or [])[:6]), *(fn.lower() for fn in (ext.get("functions") or [])[:6])],
                 )
+                if ev_id:
+                    ext["evidence_id"] = ev_id
 
         for fb in facts.get("native_fallbacks", []):
-            _add_source(
+            ev_id = _register_evidence(
                 fb["file_path"],
                 fb.get("start_line") or 1,
                 fb.get("end_line") or 1,
                 "native_fallback",
                 f"{fb.get('primary_import')} -> {fb.get('fallback_import')}",
+                fact_type="native_fallback",
+                keywords=["fallback", "importerror", "_speedups", "_native"],
             )
+            if ev_id:
+                fb["evidence_id"] = ev_id
 
-        # 2. Build token-budgeted excerpts and add relevant chunk citations only when needed
+        # 2. Build token-budgeted excerpts tagged with verified evidence IDs & attach fallback file chunks
+        ev_by_file: Dict[str, List[Dict[str, Any]]] = {}
+        for ev in evidence_registry:
+            ev_by_file.setdefault(ev["file_path"], []).append(ev)
+
         for f in ordered:
             fp = f["file_path"]
             lang = f.get("language") or "Unknown"
@@ -1387,7 +1730,6 @@ class DocFactExtractor:
 
             if fp not in files_with_specific_sources:
                 if chunks:
-                    # Pick the most informative chunk (preferring named symbol/definition over generic chunk 1)
                     ranked_chunks = sorted(
                         chunks,
                         key=lambda ch: (
@@ -1397,15 +1739,16 @@ class DocFactExtractor:
                         ),
                     )
                     chosen = ranked_chunks[0]
-                    _add_source(
+                    _register_evidence(
                         fp,
                         int(chosen.get("start_line") or 1),
                         int(chosen.get("end_line") or max(1, total_lines)),
                         chosen.get("symbol_name"),
                         chosen.get("content") or content,
+                        fact_type="code_chunk",
                     )
-                elif len(sources) < MAX_SOURCES_RETURNED:
-                    _add_source(fp, 1, max(1, total_lines), None, content)
+                else:
+                    _register_evidence(fp, 1, max(1, total_lines), None, content, fact_type="file_summary")
 
             if not content.strip():
                 continue
@@ -1421,14 +1764,41 @@ class DocFactExtractor:
             else:
                 s0, e0 = 1, max(1, total_lines)
 
+            file_evs = [
+                f"[{ev['evidence_id']}] {ev['symbol_name'] or ev['fact_type']}"
+                for ev in ev_by_file.get(fp, [])[:10]
+            ]
             excerpts.append({
                 "file_path": fp,
                 "language": lang,
                 "start_line": s0,
                 "end_line": e0,
                 "origin": classify_file_origin(fp),
+                "evidence_ids": file_evs,
                 "excerpt": snippet,
             })
             used_chars += len(snippet)
 
-        return excerpts, sources
+        # Deduplicate sources list preserving priority & exact verified line spans (excluding noisy methods when large)
+        sources: List[Dict[str, Any]] = []
+        seen_src_spans: Set[Tuple[str, int, int]] = set()
+        for ev in evidence_registry:
+            sp = (ev["file_path"], ev["start_line"], ev["end_line"])
+            if sp in seen_src_spans:
+                continue
+            seen_src_spans.add(sp)
+            sources.append({
+                "evidence_id": ev["evidence_id"],
+                "evidence_key": ev["evidence_key"],
+                "fact_type": ev["fact_type"],
+                "file_path": ev["file_path"],
+                "start_line": ev["start_line"],
+                "end_line": ev["end_line"],
+                "language": ev["language"],
+                "symbol_name": ev["symbol_name"],
+                "snippet": ev["snippet"],
+            })
+            if len(sources) >= MAX_SOURCES_RETURNED:
+                break
+
+        return excerpts, sources, evidence_registry

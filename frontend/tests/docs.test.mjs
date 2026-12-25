@@ -114,9 +114,77 @@ describe("Documentation Generator v2 TOC, citations, and Markdown export", () =>
     assert.equal(validated[0].label, "src/markupsafe/__init__.py (lines 190–205)");
   });
 
-  it("prepares clean normalized Markdown for README.md download", () => {
-    const exported = prepareReadmeExportContent("# Title\r\n\r\nBody text\r\n");
-    assert.equal(exported, "# Title\n\nBody text\n");
+  it("prepares portable README.md with GitHub commit-SHA or branch links without fabricating SHAs", () => {
+    const sources = [
+      {
+        file_path: "src/markupsafe/__init__.py",
+        start_line: 188,
+        end_line: 197,
+        symbol_name: "Markup.unescape",
+      },
+      {
+        file_path: "pyproject.toml",
+        start_line: 19,
+        end_line: 19,
+        symbol_name: "requires-python",
+      },
+    ];
+    const md = [
+      "# MarkupSafe",
+      "",
+      "Method `src/markupsafe/__init__.py` (lines 188-197) and fake `src/ghost.py` (lines 1-5).",
+      "",
+      "Also `pyproject.toml` (line 19) and internal [`Markup.unescape`](/repo/r1/files?path=src%2Fmarkupsafe%2F__init__.py&start=188&end=197).",
+      "",
+      "```python",
+      "# Keep `src/markupsafe/__init__.py` (lines 188-197) literal inside code blocks",
+      "```",
+    ].join("\n");
+
+    const commitSha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    const withSha = prepareReadmeExportContent(md, {
+      owner: "pallets",
+      name: "markupsafe",
+      defaultBranch: "main",
+      commitSha,
+      sources,
+    });
+
+    assert.ok(
+      withSha.includes(
+        `https://github.com/pallets/markupsafe/blob/${commitSha}/src/markupsafe/__init__.py#L188-L197`
+      )
+    );
+    assert.ok(
+      withSha.includes(
+        `https://github.com/pallets/markupsafe/blob/${commitSha}/pyproject.toml#L19`
+      )
+    );
+    // Unverified citation stays plain text; code block untouched; no /repo/r1/files left
+    assert.ok(!withSha.includes("github.com/pallets/markupsafe/blob/main/src/ghost.py"));
+    assert.ok(!withSha.includes("/repo/r1/files"));
+    assert.ok(
+      withSha.includes("# Keep `src/markupsafe/__init__.py` (lines 188-197) literal inside code blocks")
+    );
+
+    // Invalid commit SHA falls back cleanly to defaultBranch (never fabricates SHA)
+    const fallbackBranch = prepareReadmeExportContent(md, {
+      owner: "pallets",
+      name: "markupsafe",
+      defaultBranch: "main",
+      commitSha: "deadbeef", // invalid short/indexed hash
+      sources,
+    });
+    assert.ok(
+      fallbackBranch.includes(
+        "https://github.com/pallets/markupsafe/blob/main/src/markupsafe/__init__.py#L188-L197"
+      )
+    );
+    assert.ok(!fallbackBranch.includes("deadbeef"));
+
+    // Plain call preserves normalization
+    const plain = prepareReadmeExportContent("# Title\r\n\r\nBody text\r\n");
+    assert.equal(plain, "# Title\n\nBody text\n");
     assert.equal(slugifyHeading("Installation & Requirements"), "installation-requirements");
   });
 });

@@ -15,6 +15,9 @@ class DocSectionSchema(BaseModel):
 
 
 class DocSourceSchema(BaseModel):
+    evidence_id: Optional[str] = None
+    evidence_key: Optional[str] = None
+    fact_type: Optional[str] = None
     file_path: str
     start_line: int = 1
     end_line: int = 1
@@ -35,6 +38,7 @@ class TechDocsResponse(BaseModel):
     sources: List[DocSourceSchema] = Field(default_factory=list)
     facts: Dict[str, Any] = Field(default_factory=dict)
     validation_warnings: List[str] = Field(default_factory=list)
+    commit_sha: Optional[str] = None
     generated_at: Optional[str] = None
     indexed_revision: Optional[str] = None
     is_stale: bool = False

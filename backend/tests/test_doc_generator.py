@@ -685,3 +685,204 @@ async def test_sources_prioritize_relevant_symbol_lines_over_first_chunk(db_sess
     # TOML manifest spans point directly to requires-python / [dependency-groups] in lines 21-26
     assert any(s["start_line"] >= 21 for s in toml_sources)
     assert not any(s["start_line"] == 1 and s["end_line"] == 20 for s in toml_sources)
+
+
+@pytest.mark.asyncio
+async def test_overlapping_chunks_with_trailing_blank_lines_preserve_exact_line_numbers(db_session: AsyncSession):
+    from app.services.chunker_service import CodeChunkerService
+    from app.services.doc_generator_service import DocGeneratorService
+
+    # Construct a realistic Python file where lines 60 and 150 are blank lines
+    file_lines = ["# header"] + [f"x_{i} = {i}" for i in range(2, 60)]
+    file_lines.append("")  # line 60 exact trailing blank line of chunk 1!
+    file_lines.extend([f"y_{i} = {i}" for i in range(61, 84)])
+    file_lines.append("class Markup(str):")  # line 84 exact!
+    file_lines.extend([f"    a_{i} = {i}" for i in range(85, 150)])
+    file_lines.append("")  # line 150 exact trailing blank line!
+    file_lines.extend([f"    b_{i} = {i}" for i in range(151, 188)])
+    file_lines.append("    def unescape(self, /) -> str:")  # line 188 exact!
+    file_lines.append("        return str(self)")  # line 189 exact!
+    full_source = "\n".join(file_lines) + "\n"
+
+    chunks = CodeChunkerService(max_chunk_lines=60, overlap_lines=15).chunk_file_content(
+        content=full_source,
+        file_path="src/markupsafe/__init__.py",
+        language="Python",
+    )
+
+    repo_id = str(uuid.uuid4())
+    db_session.add(
+        Repository(
+            id=repo_id,
+            github_url="https://github.com/acme/exactlines",
+            owner="acme",
+            name="exactlines",
+            default_branch="main",
+            primary_language="Python",
+            languages_json={"Python": 100},
+            topics_json=[],
+        )
+    )
+    db_session.add(
+        RepositoryFile(
+            id=str(uuid.uuid4()),
+            repository_id=repo_id,
+            file_path="src/markupsafe/__init__.py",
+            language="Python",
+            size_bytes=len(full_source.encode("utf-8")),
+            total_lines=len(file_lines),
+        )
+    )
+    for ch in chunks:
+        db_session.add(
+            CodeChunk(
+                id=str(uuid.uuid4()),
+                repository_id=repo_id,
+                file_path=ch["file_path"],
+                language=ch["language"],
+                start_line=ch["start_line"],
+                end_line=ch["end_line"],
+                symbol_name=ch["symbol_name"],
+                content=ch["content"],
+                embedding=None,
+            )
+        )
+    await db_session.commit()
+
+    loaded_files, _, _ = await DocGeneratorService(db_session)._load_indexed_files(repo_id)
+    bundle = DocFactExtractor().build_evidence_bundle("acme/exactlines", loaded_files)
+
+    markup_cls = next(c for c in bundle.facts["public_classes"] if c["name"] == "Markup")
+    assert markup_cls["start_line"] == 84
+    unescape_m = next(m for m in markup_cls["methods"] if m["name"] == "unescape")
+    assert unescape_m["start_line"] == 188
+    assert unescape_m["end_line"] == 189
+
+
+@pytest.mark.asyncio
+async def test_evidence_id_resolution_claim_validation_and_dedup_reference(
+    db_session: AsyncSession, async_client: AsyncClient, mocker
+):
+    py_content = (
+        'def escape(s: str, /) -> str:\n'
+        '    """Escape HTML."""\n'
+        '    return s\n\n'
+        'class Markup(str):\n'
+        '    """Markup string."""\n'
+        '    def unescape(self, /) -> str:\n'
+        '        """Unescape HTML."""\n'
+        '        return str(self)\n'
+    )
+    toml_content = (
+        '[project]\n'
+        'name = "MarkupSafe"\n'
+        'requires-python = ">=3.11"\n\n'
+        '[dependency-groups]\n'
+        'tests = ["pytest"]\n\n'
+        '[tool.tox.env_run_base]\n'
+        'commands = [["pytest", "-v", "--basetemp={env_tmp_dir}"]]\n'
+    )
+    repo_id = await _seed_repo_with_files(
+        db_session,
+        owner="pallets",
+        name="markupsafe",
+        primary_language="Python",
+        file_entries=[
+            ("pyproject.toml", "TOML", toml_content),
+            ("src/markupsafe/__init__.py", "Python", py_content),
+        ],
+    )
+
+    from app.services.doc_generator_service import DocGeneratorService
+
+    loaded_files, _, _ = await DocGeneratorService(db_session)._load_indexed_files(repo_id)
+    bundle = DocFactExtractor().build_evidence_bundle("pallets/markupsafe", loaded_files)
+    ev_req_py = next(e["evidence_id"] for e in bundle.evidence_registry if e["symbol_name"] == "requires-python")
+    ev_dep_grp = next(e["evidence_id"] for e in bundle.evidence_registry if e["symbol_name"] == "[dependency-groups]")
+    ev_escape = next(e["evidence_id"] for e in bundle.evidence_registry if e["symbol_name"] == "escape")
+    ev_unescape = next(e["evidence_id"] for e in bundle.evidence_registry if e["symbol_name"] == "Markup.unescape")
+
+    # Simulate AI prompt response containing:
+    # - valid evidence IDs ([ev_req_py], [ev_unescape])
+    # - mismatched same-file evidence IDs (`Markup.unescape` citing escape ID; `requires-python` citing dependency-groups ID)
+    # - fabricated evidence ID [E999]
+    # - wrong raw LLM line number (`pyproject.toml` line 22 instead of line 3)
+    ai_response = (
+        "# pallets/markupsafe — Technical Documentation\n\n"
+        "## Overview\n"
+        f"- Python version constraint `requires-python` requires Python `>=3.11` [{ev_req_py}].\n"
+        f"- Bogus Python line `pyproject.toml` (line 22) and fabricated ref [E999].\n"
+        f"- Mismatched TOML citation for `requires-python` [{ev_dep_grp}].\n\n"
+        "## Public API Reference\n"
+        f"- `Markup.unescape(self, /) -> str` unescapes HTML entities [{ev_unescape}] [{ev_escape}].\n"
+        f"- `escape(s: str, /) -> str` escapes HTML entities [{ev_escape}].\n\n"
+        "## Testing\n"
+        "- Tox template uses `{env_tmp_dir}` substitution.\n"
+    )
+    mocker.patch("app.ai.fallback_provider.FallbackAIProvider.generate_text", return_value=ai_response)
+
+    resp = await async_client.post(f"/api/v1/repos/{repo_id}/docs/generate")
+    assert resp.status_code == 200
+    data = resp.json()
+    doc = data["documentation"]
+
+    # Valid evidence IDs resolved server-side into exact verified lines:
+    assert "`pyproject.toml` (line 3)" in doc
+    assert "`src/markupsafe/__init__.py` (lines 7-9)" in doc
+    assert "`src/markupsafe/__init__.py` (lines 1-3)" in doc
+
+    # Fabricated ID, mismatched same-file IDs, and arbitrary line numbers removed:
+    assert "[E999]" not in doc
+    assert f"[{ev_dep_grp}]" not in doc
+    assert "(line 22)" not in doc
+    # `Markup.unescape` line must NOT contain escape's line range 1-3!
+    unescape_line = next(ln for ln in doc.splitlines() if "Markup.unescape" in ln and "lines" in ln)
+    assert "(lines 7-9)" in unescape_line
+    assert "(lines 1-3)" not in unescape_line
+
+    # Tox template placeholder annotated safely in facts:
+    t_details = data["facts"]["test_command_details"]
+    assert any(td["is_template"] and "env_tmp_dir" in td["placeholders"] for td in t_details)
+
+    # No duplicate API signatures repeated under Verified Technical Reference!
+    ref_part = doc.split("## Verified Technical Reference", 1)[1]
+    assert "Markup.unescape(" not in ref_part
+    assert "Function: `escape(" not in ref_part
+    # Only uncovered symbols (like Class Markup itself) appear if missing from main body
+    assert "Runtime Package Dependencies:** None declared in project manifests." in ref_part
+
+
+@pytest.mark.asyncio
+async def test_legacy_cached_v1_docs_remain_compatible(db_session: AsyncSession, async_client: AsyncClient, mocker):
+    from app.models.schema_models import Analysis
+
+    repo_id = await _seed_repo_with_files(
+        db_session,
+        owner="legacy",
+        name="app",
+        primary_language="Python",
+        file_entries=[("app.py", "Python", "def hello():\n    return 'hi'\n")],
+    )
+    db_session.add(
+        Analysis(
+            repository_id=repo_id,
+            analysis_type="technical_docs",
+            summary="Legacy v1 doc",
+            report_json={
+                "repository_id": repo_id,
+                "owner": "legacy",
+                "name": "app",
+                "documentation": "# legacy/app\n\nLegacy doc content",
+                "sections": [{"id": "overview", "title": "Overview"}],
+            },
+        )
+    )
+    await db_session.commit()
+
+    ai_spy = mocker.patch("app.ai.fallback_provider.FallbackAIProvider.generate_text")
+    get_resp = await async_client.get(f"/api/v1/repos/{repo_id}/docs")
+    assert get_resp.status_code == 200
+    payload = get_resp.json()
+    assert "Legacy doc content" in payload["documentation"]
+    assert payload["is_stale"] is True  # Legacy version 1 automatically marked stale
+    assert ai_spy.call_count == 0

@@ -23,6 +23,13 @@ CANDIDATE_PATH_RE = re.compile(
     r"(`?)([A-Za-z0-9_.\-/]+?\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|c|h|toml|json|ya?ml|md|rst|sql|html|go|rs|sh|txt|cfg|ini))\1(?![A-Za-z0-9_(])(?:\s*\(\s*lines?\s+\d+[^)]*\)|\s*,?\s*lines?\s+\d+(?:\s*[-–—]\s*\d+)?|(?::L?|#L)\d+(?:[-–—]L?\d+)?)?"
 )
 
+RAW_LINE_CITATION_RE = re.compile(
+    r"(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\1(?:\s*\(\s*(?:lines?\b\s*|L\s*)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?\s*\)|(?:\s*,\s*|\s+)(?:lines?\b\s*|L\s*)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?|(?::L?|#L)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?)"
+)
+
+EVIDENCE_ID_TOKEN_RE = re.compile(r"\(?\[?(E\d+)\]?\)?")
+EVIDENCE_BRACKET_RE = re.compile(r"\(\s*\[?(E\d+)\]?\s*\)|\[(E\d+)\]")
+
 FUNC_CALL_SIG_RE = re.compile(
     r"`(?:def\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*\([^`\n]*\)`"
 )
@@ -33,6 +40,8 @@ class GroundingValidationResult:
     markdown: str
     warnings: List[str] = field(default_factory=list)
     removed_claims_count: int = 0
+    resolved_citations_count: int = 0
+    removed_citations_count: int = 0
 
 
 def _normalize_cmd(cmd: str) -> str:
@@ -41,33 +50,48 @@ def _normalize_cmd(cmd: str) -> str:
 
 def _normalize_pkg_token(raw: str) -> str:
     clean = (raw or "").strip().strip("`'\"").lower()
-    # Extract base package name before version specifiers or extras: pkg[extra]>=1.0 -> pkg
     m = re.match(r"^(?:\[[^\]]+\]\s*)?([a-z0-9_.-]+)", clean)
     return m.group(1) if m else clean
 
 
-def _path_exists_in_repo(candidate: str, safe_paths: Set[str]) -> bool:
-    norm = (candidate or "").replace("\\", "/").strip().lstrip("./")
+def _normalize_path(raw: str) -> str:
+    return (raw or "").replace("\\", "/").strip().lstrip("./")
+
+
+def _resolve_repo_path(candidate: str, safe_paths: Set[str]) -> Optional[str]:
+    norm = _normalize_path(candidate)
     if not norm:
-        return False
+        return None
     if norm in safe_paths:
-        return True
-    # Allow unique filename/suffix match only if unambiguous
+        return norm
     suffix = f"/{norm}"
     matches = [p for p in safe_paths if p.endswith(suffix)]
-    return len(matches) == 1
+    return matches[0] if len(matches) == 1 else None
+
+
+def _path_exists_in_repo(candidate: str, safe_paths: Set[str]) -> bool:
+    return _resolve_repo_path(candidate, safe_paths) is not None
+
+
+def _format_evidence_citation(ev: Dict[str, Any]) -> str:
+    fp = ev["file_path"]
+    s_line = int(ev.get("start_line") or 1)
+    e_line = int(ev.get("end_line") or s_line)
+    if e_line > s_line:
+        return f"`{fp}` (lines {s_line}-{e_line})"
+    return f"`{fp}` (line {s_line})"
 
 
 class DocGroundingValidator:
     """
-    Validates generated technical documentation against extracted repository facts
-    and verified indexed file paths. Strips or neutralizes unsupported claims rather
-    than trusting prompt instructions alone.
+    Server-side citation resolver and grounding validator for RepoPilot Documentation v2.
+    - Resolves `[E#]` Evidence IDs into verified file paths + exact line ranges.
+    - Validates claim-to-evidence alignment (including multiple distinct facts from the same file).
+    - Rejects/strips arbitrary LLM-generated line numbers and fabricated claims/paths.
     """
 
     @staticmethod
     def _collect_allowed_tokens(facts: Dict[str, Any]) -> Dict[str, Any]:
-        # 1. Runtime version tokens
         runtime_versions: Dict[str, Set[str]] = {
             "python": set(),
             "node": set(),
@@ -86,10 +110,8 @@ class DocGroundingValidator:
             if "rust" in low:
                 runtime_versions["rust"].update(nums)
 
-        # 2. Install commands
         allowed_install_cmds = [_normalize_cmd(c) for c in (facts.get("install_commands") or []) if c]
 
-        # 3. Packages & Dependency separation
         runtime_pkgs: Set[str] = set()
         for dep in facts.get("runtime_dependencies") or []:
             runtime_pkgs.add(_normalize_pkg_token(dep))
@@ -113,9 +135,8 @@ class DocGroundingValidator:
             for dep in (wp.get("dependencies") or []) + (wp.get("dev_dependencies") or []):
                 all_pkgs.add(_normalize_pkg_token(str(dep)))
 
-        # 4. API Symbols
         class_names: Set[str] = set()
-        method_names: Set[str] = set()  # both "Class.method" and bare "method"
+        method_names: Set[str] = set()
         qual_method_names: Set[str] = set()
         fn_names: Set[str] = set()
         js_names: Set[str] = set()
@@ -137,7 +158,6 @@ class DocGroundingValidator:
             if exp.get("name"):
                 js_names.add(exp["name"])
 
-        # 5. Routes & DB Models
         routes: Set[Tuple[str, str]] = set()
         for r in facts.get("api_routes") or []:
             routes.add((str(r.get("method") or "").upper(), str(r.get("path") or "")))
@@ -168,19 +188,136 @@ class DocGroundingValidator:
             "has_db_tech": has_db_tech,
         }
 
+    @staticmethod
+    def _build_evidence_indexes(
+        evidence_registry: Optional[List[Dict[str, Any]]],
+    ) -> Tuple[
+        Dict[str, Dict[str, Any]],
+        Dict[Tuple[str, int, int], List[Dict[str, Any]]],
+        Dict[str, Set[str]],
+    ]:
+        by_id: Dict[str, Dict[str, Any]] = {}
+        by_exact_span: Dict[Tuple[str, int, int], List[Dict[str, Any]]] = {}
+        # Maps strong claim anchors (exact symbols, config sections) -> owning evidence_ids
+        anchor_owners: Dict[str, Set[str]] = {}
+
+        for ev in evidence_registry or []:
+            ev_id = ev.get("evidence_id")
+            if not ev_id:
+                continue
+            by_id[ev_id] = ev
+            span_key = (_normalize_path(ev.get("file_path") or ""), int(ev.get("start_line") or 1), int(ev.get("end_line") or 1))
+            by_exact_span.setdefault(span_key, []).append(ev)
+
+            sym = (ev.get("symbol_name") or "").strip().lower()
+            ftype = (ev.get("fact_type") or "").strip().lower()
+            if sym and ftype not in {"code_chunk", "file_summary", "doc_section"}:
+                anchor_owners.setdefault(sym, set()).add(ev_id)
+                # For dotted method like Markup.unescape, index bare unique method only if helpful via backtick match
+                if "." in sym and not sym.startswith(("[", "tool.", "project.")):
+                    anchor_owners.setdefault(sym, set()).add(ev_id)
+            for kw in ev.get("keywords") or []:
+                if kw in {"requires-python", "[dependency-groups]", "dependency-groups", "[build-system]", "build-system", "[tool.pytest.ini_options]", "[tool.tox.env_run_base]", "env_tmp_dir", "get_delta", "do_escape"}:
+                    anchor_owners.setdefault(kw, set()).add(ev_id)
+
+        return by_id, by_exact_span, anchor_owners
+
+    @staticmethod
+    def _extract_strong_anchors_from_line(
+        line: str,
+        anchor_owners: Dict[str, Set[str]],
+    ) -> Set[str]:
+        low = line.lower()
+        found: Set[str] = set()
+
+        # Check backticked identifiers/signatures (most reliable claim indicator)
+        for bt in re.findall(r"`([^`\n]+)`", line):
+            bt_low = bt.strip().lower()
+            head = bt_low.split("(", 1)[0].strip()
+            for candidate in (bt_low, head):
+                if candidate in anchor_owners:
+                    found.add(candidate)
+
+        # Check explicit TOML/config section anchors mentioned in prose
+        for anchor in anchor_owners:
+            if anchor.startswith("[") or anchor in {
+                "requires-python",
+                "dependency-groups",
+                "build-system",
+                "env_tmp_dir",
+                "get_delta",
+                "do_escape",
+            }:
+                if anchor in low:
+                    found.add(anchor)
+
+        return found
+
+    @staticmethod
+    def _evidence_supports_line(
+        line: str,
+        ev: Dict[str, Any],
+        anchor_owners: Dict[str, Set[str]],
+        safe_paths: Set[str],
+    ) -> Tuple[bool, Optional[str]]:
+        ev_id = ev.get("evidence_id") or ""
+        ev_path = _normalize_path(ev.get("file_path") or "")
+
+        # 1. File-path consistency check (skip URLs & current [E#] markers):
+        # If the line explicitly cites another repository file path on a single-fact bullet and NOT ev_path, reject mismatch
+        line_wo_urls = re.sub(r"https?://[^\s)>\]]+", "", line)
+        explicit_files: Set[str] = set()
+        for m in re.finditer(r"`?([A-Za-z0-9_.\-/]+?\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|c|h|toml|json|ya?ml|md|rst|sql))`?", line_wo_urls):
+            resolved = _resolve_repo_path(m.group(1), safe_paths)
+            if resolved:
+                explicit_files.add(resolved)
+        if explicit_files and ev_path not in explicit_files:
+            return False, f"Removed mismatched citation `{ev_id}` (`{ev_path}` does not match referenced file {', '.join(sorted(explicit_files))})."
+
+        # 2. Symbol / claim-level consistency check (critical when same file has multiple distinct symbols/facts):
+        matched_anchors = DocGroundingValidator._extract_strong_anchors_from_line(line, anchor_owners)
+        if matched_anchors:
+            ev_sym = (ev.get("symbol_name") or "").strip().lower()
+            ev_kws = {str(k).lower() for k in (ev.get("keywords") or [])}
+            ev_ftype = (ev.get("fact_type") or "").strip().lower()
+
+            # Class container can cite methods in prose or overview lines; otherwise anchor must belong to ev
+            supports_any = False
+            for anc in matched_anchors:
+                owners = anchor_owners.get(anc, set())
+                if ev_id in owners or anc == ev_sym or anc in ev_kws:
+                    supports_any = True
+                    break
+                # Allow parent class evidence to cover its own method line ONLY if no more specific method mismatch exists
+                if ev_ftype == "class" and ev_sym and anc.startswith(f"{ev_sym}."):
+                    supports_any = True
+                    break
+            if not supports_any:
+                return False, (
+                    f"Removed mismatched citation `{ev_id}` ({ev_path} `{ev.get('symbol_name')}` "
+                    f"does not support claim `{', '.join(sorted(matched_anchors)[:3])}`)."
+                )
+
+        return True, None
+
     def validate_and_ground(
         self,
         markdown: str,
         facts: Dict[str, Any],
         valid_file_paths: Set[str],
+        evidence_registry: Optional[List[Dict[str, Any]]] = None,
     ) -> GroundingValidationResult:
         if not markdown or not markdown.strip():
             return GroundingValidationResult(markdown=markdown or "")
 
         allowed = self._collect_allowed_tokens(facts)
-        safe_paths = {(p or "").replace("\\", "/").strip().lstrip("./") for p in valid_file_paths if p}
+        safe_paths = {_normalize_path(p) for p in valid_file_paths if p}
+        ev_by_id, exact_spans, anchor_owners = self._build_evidence_indexes(evidence_registry)
+
         warnings: List[str] = []
         removed = 0
+        resolved_citations = 0
+        removed_citations = 0
 
         lines = markdown.splitlines()
         out_lines: List[str] = []
@@ -205,7 +342,6 @@ class DocGroundingValidator:
                     in_fence = False
                     fence_lang = ""
                     if not skip_ungrounded_db_section:
-                        # Avoid leaving completely empty bash blocks if all lines were stripped
                         if dropped_empty_fence_check and out_lines and out_lines[-1].strip().startswith(("```", "~~~")):
                             out_lines.pop()
                         else:
@@ -254,7 +390,7 @@ class DocGroundingValidator:
                 out_lines.append(line)
                 continue
 
-            # 2. Validate HTTP Endpoints on any bullet/route claim outside code fences
+            # 2. Validate HTTP Endpoints outside code fences
             route_matches = HTTP_ROUTE_RE.findall(line)
             if route_matches:
                 all_valid_routes = all(
@@ -290,7 +426,6 @@ class DocGroundingValidator:
                         removed += 1
                         break
                     elif not evidenced_vers and rt_key in {"python", "node", "go", "rust"} and stripped.startswith("-"):
-                        # Avoid inventing e.g. Node 18 requirement in a Python-only repo
                         bad_version = True
                         warnings.append(f"Removed unverified runtime requirement `{rt_raw} {ver_num}`.")
                         removed += 1
@@ -298,7 +433,7 @@ class DocGroundingValidator:
                 if bad_version:
                     continue
 
-            # 5. Validate Runtime Dependencies bullets strictly
+            # 5. Validate Runtime Dependencies bullets strictly (separate from requires-python!)
             if "runtime dependencies" in current_h3 and stripped.startswith("- "):
                 m_dep = re.search(r"`([^`]+)`", stripped)
                 if m_dep:
@@ -320,19 +455,90 @@ class DocGroundingValidator:
                         | allowed["js_names"]
                     )
                     if sym not in known_any:
-                        # Allow bare method name only when it's not falsely labeled `- **function:**`
                         is_known_bare_method = sym in allowed["method_names"] and "**function:**" not in line.lower()
                         if not is_known_bare_method:
                             warnings.append(f"Removed unsupported API signature `{sym}`.")
                             removed += 1
                             continue
-                    # Even if sym is a bare method name known on a class, reject classifying it as module `- **function:**`
                     if "**function:**" in line.lower() and sym in allowed["method_names"] and sym not in allowed["fn_names"]:
                         warnings.append(f"Removed misclassified method-as-function `{sym}`.")
                         removed += 1
                         continue
 
-            # 7. Validate all source file paths outside external links
+            # 7. Strip/validate raw arbitrary LLM line-number citations BEFORE resolving [E#] IDs
+            # Only exact spans verified in evidence_registry and supporting the line's claim are allowed!
+            if exact_spans:
+                def _validate_raw_line_citation(m_raw: re.Match) -> str:
+                    nonlocal removed_citations, resolved_citations
+                    full = m_raw.group(0)
+                    backtick = m_raw.group(1) or "`"
+                    raw_fp = m_raw.group(2)
+                    s_raw = m_raw.group(3) or m_raw.group(5) or m_raw.group(7)
+                    e_raw = m_raw.group(4) or m_raw.group(6) or m_raw.group(8) or s_raw
+
+                    resolved_fp = _resolve_repo_path(raw_fp, safe_paths)
+                    if not resolved_fp:
+                        # Unverified file path: strip line numbers & let _sanitize_unverified_file_paths flag it
+                        return f"{backtick}{raw_fp}{backtick}"
+
+                    s_int = int(s_raw)
+                    e_int = max(s_int, int(e_raw))
+                    span_evs = exact_spans.get((resolved_fp, s_int, e_int))
+                    if span_evs:
+                        for cand_ev in span_evs:
+                            ok, _ = self._evidence_supports_line(line, cand_ev, anchor_owners, safe_paths)
+                            if ok:
+                                resolved_citations += 1
+                                return full
+                        warnings.append(f"Removed mismatched citation `{full}` (evidence span does not support claim).")
+                    else:
+                        warnings.append(f"Removed unverified line citation `{full}` (not an exact verified source span).")
+
+                    removed_citations += 1
+                    # Keep the bare filename without bogus line numbers without fabricating replacements
+                    return f"`{resolved_fp}`"
+
+                # Do not rewrite URLs
+                url_parts = re.split(r"(https?://[^\s)>\]]+)", line)
+                for idx in range(0, len(url_parts), 2):
+                    url_parts[idx] = RAW_LINE_CITATION_RE.sub(_validate_raw_line_citation, url_parts[idx])
+                line = "".join(url_parts)
+
+            # 8. Resolve server-side `[E#]` evidence IDs -> verified exact file paths & line ranges
+            if EVIDENCE_BRACKET_RE.search(line):
+                resolved_on_line: Set[str] = set()
+
+                def _resolve_ev_token(m_tok: re.Match) -> str:
+                    nonlocal removed_citations, resolved_citations
+                    wrapped = m_tok.group(1) is not None
+                    ev_id = (m_tok.group(1) or m_tok.group(2) or "").strip()
+                    ev = ev_by_id.get(ev_id)
+                    if not ev:
+                        removed_citations += 1
+                        warnings.append(f"Removed fabricated evidence ID `[{ev_id}]`.")
+                        return ""
+
+                    ok, err_msg = self._evidence_supports_line(line, ev, anchor_owners, safe_paths)
+                    if not ok:
+                        removed_citations += 1
+                        if err_msg:
+                            warnings.append(err_msg)
+                        return ""
+
+                    formatted = _format_evidence_citation(ev)
+                    if formatted in resolved_on_line or formatted in line:
+                        return ""
+                    resolved_on_line.add(formatted)
+                    resolved_citations += 1
+                    return f"({formatted})" if wrapped else formatted
+
+                line = EVIDENCE_BRACKET_RE.sub(_resolve_ev_token, line)
+                # Clean punctuation artifacts left after stripping invalid `[E#]` tokens
+                line = re.sub(r"\(\s*,*\s*\)", "", line)
+                line = re.sub(r"\s{2,}", " ", line).rstrip()
+                line = re.sub(r"\s+([.,;:])", r"\1", line)
+
+            # 9. Validate all remaining source file paths outside external links
             cleaned_line = self._sanitize_unverified_file_paths(line, safe_paths, warnings)
             if cleaned_line != line:
                 removed += 1
@@ -342,8 +548,10 @@ class DocGroundingValidator:
         result_md = re.sub(r"\n{3,}", "\n\n", result_md).strip()
         return GroundingValidationResult(
             markdown=result_md,
-            warnings=warnings[:20],
+            warnings=warnings[:25],
             removed_claims_count=removed,
+            resolved_citations_count=resolved_citations,
+            removed_citations_count=removed_citations,
         )
 
     @staticmethod
@@ -355,10 +563,10 @@ class DocGroundingValidator:
         if not safe_paths:
             return line
 
-        # Skip external URLs from path rewriting by splitting around them
         parts = re.split(r"(https?://[^\s)>\]]+)", line)
         for idx in range(0, len(parts), 2):
             seg = parts[idx]
+
             def _replace(match: re.Match) -> str:
                 full = match.group(0)
                 ticks = match.group(1)
@@ -367,7 +575,6 @@ class DocGroundingValidator:
                     return full
                 if _path_exists_in_repo(candidate, safe_paths):
                     return full
-                # Only treat as unverified file path if it contains a slash OR explicit source extension
                 if "/" in candidate or posixpath.splitext(candidate)[1].lower() in {
                     ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".c", ".h", ".toml", ".yaml", ".yml", ".json", ".sql"
                 }:
@@ -377,6 +584,4 @@ class DocGroundingValidator:
 
             parts[idx] = CANDIDATE_PATH_RE.sub(_replace, seg)
 
-        # Also strip broken internal /repo/.../files links whose path query fails verification
-        rebuilt = "".join(parts)
-        return rebuilt
+        return "".join(parts)

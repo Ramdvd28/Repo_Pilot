@@ -80,6 +80,9 @@ export interface IngestionSummary {
 }
 
 export interface ChunkSource {
+  evidence_id?: string | null;
+  evidence_key?: string | null;
+  fact_type?: string | null;
   file_path: string;
   start_line: number;
   end_line: number;
@@ -268,6 +271,7 @@ export interface TechDocsResponse {
   sources?: ChunkSource[];
   facts?: Record<string, unknown>;
   validation_warnings?: string[];
+  commit_sha?: string | null;
   generated_at?: string | null;
   indexed_revision?: string | null;
   is_stale?: boolean;
