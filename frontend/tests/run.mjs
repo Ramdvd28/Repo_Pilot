@@ -21,6 +21,7 @@ try {
     [
       tscBin,
       path.join(frontendRoot, "lib", "citations.ts"),
+      path.join(frontendRoot, "lib", "docs.ts"),
       path.join(frontendRoot, "lib", "architecture.ts"),
       path.join(frontendRoot, "lib", "architectureLayout.ts"),
       path.join(frontendRoot, "lib", "architectureExport.ts"),
@@ -54,6 +55,7 @@ try {
   );
 
   const compiledCitations = path.join(tmpOutDir, "lib", "citations.js");
+  const compiledDocs = path.join(tmpOutDir, "lib", "docs.js");
   const compiledArchitecture = path.join(tmpOutDir, "lib", "architecture.js");
   const compiledArchitectureLayout = path.join(
     tmpOutDir,
@@ -87,6 +89,7 @@ try {
       path.join(__dirname, "citations.test.mjs"),
       path.join(__dirname, "architecture.test.mjs"),
       path.join(__dirname, "markdown.test.mjs"),
+      path.join(__dirname, "docs.test.mjs"),
     ],
     {
       stdio: "inherit",
@@ -94,6 +97,7 @@ try {
         ...process.env,
         NODE_PATH: path.join(frontendRoot, "node_modules"),
         CITATIONS_MODULE_PATH: compiledCitations,
+        DOCS_MODULE_PATH: compiledDocs,
         ARCHITECTURE_MODULE_PATH: compiledArchitecture,
         ARCHITECTURE_LAYOUT_MODULE_PATH: compiledArchitectureLayout,
         ARCHITECTURE_EXPORT_MODULE_PATH: compiledArchitectureExport,

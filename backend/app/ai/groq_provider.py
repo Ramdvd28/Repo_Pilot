@@ -18,6 +18,7 @@ class GroqProvider(AIProvider):
     def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
         self.api_key = api_key or settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
         self.model_name = model_name or settings.GROQ_MODEL or "openai/gpt-oss-120b"
+        self.last_finish_reason: Optional[str] = None
 
     async def generate_text(
         self,
@@ -26,6 +27,7 @@ class GroqProvider(AIProvider):
         temperature: float = 0.2,
         max_tokens: int = 2048
     ) -> str:
+        self.last_finish_reason = None
         if self.api_key:
             messages = []
             if system_prompt:
@@ -52,6 +54,8 @@ class GroqProvider(AIProvider):
                     data = response.json()
                     choices = data.get("choices", [])
                     if choices and "message" in choices[0]:
+                        fr = choices[0].get("finish_reason")
+                        self.last_finish_reason = str(fr) if fr is not None else None
                         return choices[0]["message"].get("content", "") or ""
                     raise AIProviderError("Groq returned empty response", provider="groq")
                 

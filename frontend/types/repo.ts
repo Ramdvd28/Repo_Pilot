@@ -260,6 +260,18 @@ export interface TechDocsResponse {
   repository_id: string;
   owner: string;
   name: string;
+  status?: string;
+  generation_mode?: string;
+  repository_type?: string;
   documentation: string;
   sections: DocSection[];
+  sources?: ChunkSource[];
+  facts?: Record<string, unknown>;
+  validation_warnings?: string[];
+  generated_at?: string | null;
+  indexed_revision?: string | null;
+  is_stale?: boolean;
+  insufficient_evidence?: boolean;
+  truncated?: boolean;
+  error_message?: string | null;
 }

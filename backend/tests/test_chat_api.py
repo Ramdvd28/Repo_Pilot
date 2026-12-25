@@ -283,10 +283,35 @@ async def test_chat_session_isolation_across_repositories(async_client: AsyncCli
 @pytest.mark.asyncio
 async def test_non_chat_ai_endpoint_returns_clean_503_on_provider_error(async_client: AsyncClient, db_session, mocker):
     """AIProviderError on non-chat endpoints (e.g. /docs/generate) returns sanitized HTTP 503."""
+    import uuid
     from app.ai.base import AIProviderError
+    from app.models.schema_models import CodeChunk, RepositoryFile
 
     repo = Repository(id="docs-fail-repo", github_url="https://github.com/t/docsfail", owner="t", name="docsfail")
     db_session.add(repo)
+    db_session.add(
+        RepositoryFile(
+            id=str(uuid.uuid4()),
+            repository_id="docs-fail-repo",
+            file_path="main.py",
+            language="Python",
+            size_bytes=20,
+            total_lines=1,
+        )
+    )
+    db_session.add(
+        CodeChunk(
+            id=str(uuid.uuid4()),
+            repository_id="docs-fail-repo",
+            file_path="main.py",
+            language="Python",
+            start_line=1,
+            end_line=1,
+            symbol_name=None,
+            content="def main():\n    pass\n",
+            embedding=None,
+        )
+    )
     await db_session.commit()
 
     mocker.patch(

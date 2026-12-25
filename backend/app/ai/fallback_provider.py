@@ -24,6 +24,7 @@ class FallbackAIProvider(AIProvider):
     ):
         self.primary = primary or GeminiProvider()
         self.fallback = fallback or GroqProvider()
+        self.last_finish_reason: Optional[str] = None
 
     async def generate_text(
         self,
@@ -32,6 +33,7 @@ class FallbackAIProvider(AIProvider):
         temperature: float = 0.2,
         max_tokens: int = 2048
     ) -> str:
+        self.last_finish_reason = None
         primary_error: Optional[Exception] = None
 
         # 1. Attempt Gemini (Primary)
@@ -42,19 +44,23 @@ class FallbackAIProvider(AIProvider):
             # If primary has no API key but fallback does, skip directly to fallback
             if not primary_has_key and fallback_has_key:
                 logger.info("Gemini API key not configured; routing request directly to Groq fallback.")
-                return await self.fallback.generate_text(
+                res = await self.fallback.generate_text(
                     prompt=prompt,
                     system_prompt=system_prompt,
                     temperature=temperature,
                     max_tokens=max_tokens
                 )
+                self.last_finish_reason = getattr(self.fallback, "last_finish_reason", None)
+                return res
 
-            return await self.primary.generate_text(
+            res = await self.primary.generate_text(
                 prompt=prompt,
                 system_prompt=system_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens
             )
+            self.last_finish_reason = getattr(self.primary, "last_finish_reason", None)
+            return res
         except Exception as exc:
             primary_error = exc
             logger.warning(
@@ -77,12 +83,14 @@ class FallbackAIProvider(AIProvider):
 
         # 2. Attempt Groq (Automatic Fallback)
         try:
-            return await self.fallback.generate_text(
+            res = await self.fallback.generate_text(
                 prompt=prompt,
                 system_prompt=system_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens
             )
+            self.last_finish_reason = getattr(self.fallback, "last_finish_reason", None)
+            return res
         except Exception as fallback_exc:
             logger.error(
                 "Both AI providers failed. Primary error: %s | Fallback error: %s",

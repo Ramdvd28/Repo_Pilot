@@ -12,6 +12,7 @@ import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { MermaidDiagram } from "./MermaidDiagram";
 import type { ChunkSource } from "../types/repo";
 import { linkifyInlineCitations } from "../lib/citations";
+import { slugifyHeading } from "../lib/docs";
 
 const SAFE_EXTERNAL_LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
@@ -111,38 +112,71 @@ interface MarkdownRendererProps {
 }
 
 /* ---------- custom components for react-markdown ---------- */
+function extractHeadingText(node: React.ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") {
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map(extractHeadingText).join("");
+  }
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractHeadingText(node.props?.children);
+  }
+  return "";
+}
+
 function buildComponents(compact: boolean): Components {
+  const seenHeadingSlugs = new Set<string>();
+  const getHeadingId = (children: React.ReactNode): string | undefined => {
+    const base = slugifyHeading(extractHeadingText(children));
+    if (!base) return undefined;
+    let candidate = base;
+    let counter = 2;
+    while (seenHeadingSlugs.has(candidate)) {
+      candidate = `${base}-${counter}`;
+      counter += 1;
+    }
+    seenHeadingSlugs.add(candidate);
+    return candidate;
+  };
+
   return {
     /* ---- Headings ---- */
     h1: ({ children }) => (
       <h1
+        id={getHeadingId(children)}
         className={`${
           compact ? "text-xl" : "text-2xl sm:text-3xl"
-        } font-extrabold text-white mt-10 mb-4 pb-2 border-b border-border`}
+        } font-extrabold text-white mt-10 mb-4 pb-2 border-b border-border scroll-mt-24`}
       >
         {children}
       </h1>
     ),
     h2: ({ children }) => (
       <h2
+        id={getHeadingId(children)}
         className={`${
           compact ? "text-lg" : "text-xl sm:text-2xl"
-        } font-bold text-white mt-8 mb-3 pb-1.5 border-b border-border/60`}
+        } font-bold text-white mt-8 mb-3 pb-1.5 border-b border-border/60 scroll-mt-24`}
       >
         {children}
       </h2>
     ),
     h3: ({ children }) => (
       <h3
+        id={getHeadingId(children)}
         className={`${
           compact ? "text-base" : "text-lg sm:text-xl"
-        } font-semibold text-gray-100 mt-6 mb-2`}
+        } font-semibold text-gray-100 mt-6 mb-2 scroll-mt-24`}
       >
         {children}
       </h3>
     ),
     h4: ({ children }) => (
-      <h4 className="text-base font-semibold text-gray-200 mt-5 mb-1.5">
+      <h4
+        id={getHeadingId(children)}
+        className="text-base font-semibold text-gray-200 mt-5 mb-1.5 scroll-mt-24"
+      >
         {children}
       </h4>
     ),
@@ -328,11 +362,11 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   repoId,
   sources,
 }: MarkdownRendererProps) {
-  const components = React.useMemo(() => buildComponents(compact), [compact]);
   const processedContent = React.useMemo(
     () => linkifyInlineCitations(content, repoId, sources),
     [content, repoId, sources]
   );
+  const components = buildComponents(compact);
 
   return (
     <div className={`markdown-body ${className}`}>

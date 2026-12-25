@@ -59,6 +59,7 @@ class GeminiProvider(AIProvider):
         # Respect explicit api_key=None if caller intentionally constructs unconfigured provider
         self.api_key = api_key if api_key is not None else (settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY"))
         self.model_name = model_name or settings.GEMINI_MODEL or "gemini-3.8-flash"
+        self.last_finish_reason: Optional[str] = None
         self._client = None
         if HAS_GENAI_SDK and self.api_key:
             self._client = genai.Client(api_key=self.api_key)
@@ -110,6 +111,7 @@ class GeminiProvider(AIProvider):
         temperature: float = 0.2,
         max_tokens: int = 2048
     ) -> str:
+        self.last_finish_reason = None
         if self.api_key and HAS_GENAI_SDK:
             client = self._get_client()
             if client is not None:
@@ -131,6 +133,10 @@ class GeminiProvider(AIProvider):
                         ),
                         timeout=settings.AI_TIMEOUT_SECONDS,
                     )
+                    candidates = getattr(response, "candidates", None) or []
+                    if candidates:
+                        raw_reason = getattr(candidates[0], "finish_reason", None)
+                        self.last_finish_reason = str(raw_reason) if raw_reason is not None else None
                     if response and getattr(response, "text", None):
                         return response.text
                     raise AIProviderError("Gemini returned an empty or blocked response", provider="gemini")
