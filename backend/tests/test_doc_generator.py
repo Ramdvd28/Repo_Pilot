@@ -886,3 +886,539 @@ async def test_legacy_cached_v1_docs_remain_compatible(db_session: AsyncSession,
     assert "Legacy doc content" in payload["documentation"]
     assert payload["is_stale"] is True  # Legacy version 1 automatically marked stale
     assert ai_spy.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_grouped_evidence_ids_multiline_deps_and_generic_entrypoint(
+    db_session: AsyncSession, async_client: AsyncClient, mocker
+):
+    import re
+    from app.services.doc_generator_service import DocGeneratorService
+
+    toml_content = (
+        '[project]\n'
+        'name = "SafeText"\n'
+        'requires-python = ">=3.11"\n\n'
+        '[dependency-groups]\n'
+        'dev = [\n'
+        '    "ruff",\n'
+        '    "tox",\n'
+        '    "tox-uv",\n'
+        ']\n'
+        'tests = [\n'
+        '    "pytest",\n'
+        '    "pytest-run-parallel",\n'
+        ']\n'
+    )
+    py_content = (
+        'try:\n'
+        '    from ._speedups import _escape_inner\n'
+        'except ImportError:\n'
+        '    from ._native import _escape_inner\n\n'
+        'def escape(s: str, /) -> str:\n'
+        '    return s\n\n'
+        'def escape_silent(s: str | None, /) -> str:\n'
+        '    return s or ""\n\n'
+        'def soft_str(s: object, /) -> str:\n'
+        '    return str(s)\n\n'
+        'class Markup(str):\n'
+        '    def unescape(self, /) -> str:\n'
+        '        return str(self)\n'
+    )
+    setup_content = (
+        'from setuptools import Extension, setup\n'
+        'ext_modules = [Extension("safetext._speedups", ["src/safetext/_speedups.c"])]\n'
+        'setup(name="SafeText", ext_modules=ext_modules)\n'
+    )
+    c_content = (
+        '#include <Python.h>\n'
+        '#define GET_DELTA(a, b)\n'
+        'static PyObject* esc(PyObject *x) { return x; }\n'
+    )
+
+    repo_id = await _seed_repo_with_files(
+        db_session,
+        owner="org",
+        name="safetext",
+        primary_language="Python",
+        file_entries=[
+            ("pyproject.toml", "TOML", toml_content),
+            ("setup.py", "Python", setup_content),
+            ("src/safetext/__init__.py", "Python", py_content),
+            ("src/safetext/_native.py", "Python", "def _escape_inner(s: str) -> str:\n    return s\n"),
+            ("src/safetext/_speedups.c", "C", c_content),
+        ],
+    )
+
+    loaded_files, _, _ = await DocGeneratorService(db_session)._load_indexed_files(repo_id)
+    bundle = DocFactExtractor().build_evidence_bundle("org/safetext", loaded_files)
+
+    ev_by_sym = {e["symbol_name"]: e for e in bundle.evidence_registry}
+    # 1. Dependency group spans MUST cover the entire multi-line declaration (not line 6-6 / 11-11)
+    assert (ev_by_sym["[dependency-groups].dev"]["start_line"], ev_by_sym["[dependency-groups].dev"]["end_line"]) == (6, 10)
+    assert (ev_by_sym["[dependency-groups].tests"]["start_line"], ev_by_sym["[dependency-groups].tests"]["end_line"]) == (11, 14)
+
+    # 2. Entrypoint evidence must exist and point cleanly to the generic file (fact_type="entrypoint")
+    ev_ep = ev_by_sym["entrypoint"]
+    assert ev_ep["fact_type"] == "entrypoint"
+    assert ev_ep["file_path"] == "src/safetext/__init__.py"
+
+    e_markup = ev_by_sym["Markup"]["evidence_id"]
+    e_unescape = ev_by_sym["Markup.unescape"]["evidence_id"]
+    e_esc = ev_by_sym["escape"]["evidence_id"]
+    e_esc_sil = ev_by_sym["escape_silent"]["evidence_id"]
+    e_soft = ev_by_sym["soft_str"]["evidence_id"]
+    e_setup = ev_by_sym["safetext._speedups"]["evidence_id"]
+    e_c = ev_by_sym["_speedups.c"]["evidence_id"]
+    e_dev = ev_by_sym["[dependency-groups].dev"]["evidence_id"]
+    e_tests = ev_by_sym["[dependency-groups].tests"]["evidence_id"]
+    e_req_py = ev_by_sym["requires-python"]["evidence_id"]
+    e_ep = ev_ep["evidence_id"]
+
+    # Simulate observed production grouped / space / no-space / adjacent / parenthesized / mixed IDs + code block
+    ai_output = (
+        "# org/safetext — Technical Documentation\n\n"
+        "## Overview\n"
+        f"- **Repository Type:** `library`\n"
+        f"- **Entrypoint:** `src/safetext/__init__.py` (package) [{e_ep}]\n"
+        f"- Public API provides `Markup`, `escape`, `escape_silent`, and `soft_str` [{e_markup}, {e_esc}, {e_esc_sil}, {e_soft}].\n\n"
+        "## Installation & Requirements\n"
+        "Installation commands are not explicitly documented in the indexed repository files.\n"
+        f"- **Runtime Requirements:** Python `>=3.11` (`requires-python`) [{e_req_py}].\n\n"
+        "## Public API Reference\n"
+        f"- Method `Markup.unescape(self, /) -> str` [{e_unescape}, {e_esc}, {e_unescape}, E999].\n"
+        f"- Functions `escape(s)` and `soft_str(s)` [{e_esc}][{e_soft}].\n\n"
+        "## Internal Architecture\n"
+        f"- C extension `_speedups` compiled from `setup.py` and `src/safetext/_speedups.c` [{e_setup},{e_c}].\n"
+        "- Completely unknown placeholders [E888, E999] should disappear cleanly.\n\n"
+        "## Usage Examples\n"
+        "```python\n"
+        "# Preserved literal tokens inside code block:\n"
+        "items = [E22, E56]\n"
+        "```\n\n"
+        "## Dependencies & Optional Groups\n"
+        "- Runtime Package Dependencies: None declared in project manifests.\n"
+        f"- Dependency groups (`dev`: `ruff`, `tox`, `tox-uv`; `tests`: `pytest`, `pytest-run-parallel`) ([{e_dev}, {e_tests}]).\n"
+    )
+    mocker.patch("app.ai.fallback_provider.FallbackAIProvider.generate_text", return_value=ai_output)
+
+    resp = await async_client.post(f"/api/v1/repos/{repo_id}/docs/generate")
+    assert resp.status_code == 200
+    data = resp.json()
+    doc = data["documentation"]
+
+    # Zero unresolved [E#] placeholders anywhere outside fenced code blocks
+    non_code = re.sub(r"```[\s\S]*?```", "", doc)
+    assert re.search(r"\[\s*E\d+", non_code) is None
+    assert "E888" not in non_code and "E999" not in non_code
+    # Fenced code block example untouched
+    assert "items = [E22, E56]" in doc
+
+    # Entrypoint bullet did not inherit class Markup lines 15-17 or echo duplicate backticks
+    ep_line = next(ln for ln in doc.splitlines() if "**Entrypoint:**" in ln)
+    assert "(lines 15" not in ep_line
+
+    # Grouped IDs resolved & deduplicated cleanly
+    assert "`src/safetext/__init__.py` (lines 15-17)" in doc
+    assert "`src/safetext/__init__.py` (lines 6-7)" in doc
+    assert "`src/safetext/__init__.py` (lines 9-10)" in doc
+    assert "`src/safetext/__init__.py` (lines 12-13)" in doc
+    assert "`setup.py` (line 2)" in doc
+    assert "`src/safetext/_speedups.c` (lines 1-3)" in doc
+    assert "`pyproject.toml` (lines 6-10)" in doc
+    assert "`pyproject.toml` (lines 11-14)" in doc
+
+    # Mixed Markup.unescape line stripped unrelated `escape` citation & kept `Markup.unescape` lines 16-17 once
+    unescape_line = next(ln for ln in doc.splitlines() if "Method `Markup.unescape" in ln)
+    assert "(lines 16-17)" in unescape_line
+    assert "(lines 6-7)" not in unescape_line
+    assert unescape_line.count("lines 16-17") == 1
+
+    # Verified Technical Reference must NOT repeat runtime requirements or dependency groups already documented!
+    if "## Verified Technical Reference" in doc:
+        ref_part = doc.split("## Verified Technical Reference", 1)[1]
+        assert "Runtime / Language Version Requirements" not in ref_part
+        assert "Dev / Tooling Dependency Groups" not in ref_part
+        assert "Runtime Package Dependencies" not in ref_part
+
+
+@pytest.mark.asyncio
+async def test_fence_normalization_native_fallback_cross_file_and_adjacent_dedupe(db_session, async_client, mocker):
+    """
+    Regression test covering Tasks 2, 3, and 4:
+    - Heading/prose + fence concatenations (``` and ~~~) are repaired before truncation & validation.
+    - Verified cross-file `native_fallback` citation (`__init__.py`) survives when `_speedups.c` and `_native.py`
+      are named on the same line, while unrelated or fabricated citations are still stripped.
+    - Bare adjacent filenames before `[E#]` merge cleanly without duplicating adjacent file references.
+    """
+    from app.analyzers.doc_fact_extractor import DocFactExtractor
+    from app.analyzers.doc_grounding_validator import normalize_markdown_fences
+    from app.services.doc_generator_service import DocGeneratorService
+
+    raw_concat = "## Usage Examples```pycon\n>>> 1 + 1\n2\n```\nNext:~~~python\nprint('ok')  # [E999]\n~~~"
+    normalized = normalize_markdown_fences(raw_concat)
+    assert "## Usage Examples\n\n```pycon\n" in normalized
+    assert "Next:\n\n~~~python\n" in normalized
+
+    toml_content = (
+        '[project]\nname = "safetext"\nrequires-python = ">=3.11"\n'
+    )
+    init_content = (
+        "from __future__ import annotations\n\n"
+        "try:\n"
+        "    from ._speedups import _escape_inner\n"
+        "except ImportError:\n"
+        "    from ._native import _escape_inner\n\n"
+        "def escape(s: str) -> str:\n"
+        "    return _escape_inner(s)\n"
+    )
+    precommit_content = "repos:\n  - repo: https://example.com/ruff\n    rev: v1\n"
+    readme_content = "# SafeText\n\nEscapes unsafe HTML characters cleanly.\n\n```pycon\n>>> escape('<a>')\n```\n"
+
+    repo_id = await _seed_repo_with_files(
+        db_session,
+        owner="org",
+        name="safetext-cross",
+        primary_language="Python",
+        file_entries=[
+            ("pyproject.toml", "TOML", toml_content),
+            ("README.md", "Markdown", readme_content),
+            (".pre-commit-config.yaml", "YAML", precommit_content),
+            ("src/safetext/__init__.py", "Python", init_content),
+            ("src/safetext/_native.py", "Python", "def _escape_inner(s: str) -> str:\n    return s\n"),
+            ("src/safetext/_speedups.c", "C", "#include <Python.h>\n#define GET_DELTA(a, b)\n"),
+        ],
+    )
+
+    loaded_files, _, _ = await DocGeneratorService(db_session)._load_indexed_files(repo_id)
+    bundle = DocFactExtractor().build_evidence_bundle("org/safetext-cross", loaded_files)
+    ev_by_sym = {e["symbol_name"]: e for e in bundle.evidence_registry}
+
+    ev_fb = ev_by_sym["native_fallback"]
+    assert ev_fb["file_path"] == "src/safetext/__init__.py"
+    assert "src/safetext/_speedups.c" in (ev_fb.get("related_paths") or [])
+    assert "src/safetext/_native.py" in (ev_fb.get("related_paths") or [])
+
+    e_fb = ev_fb["evidence_id"]
+    e_esc = ev_by_sym["escape"]["evidence_id"]
+    e_c = ev_by_sym["_speedups.c"]["evidence_id"]
+    # Find README section / summary evidence ID
+    e_readme = next(e["evidence_id"] for e in bundle.evidence_registry if e["file_path"] == "README.md")
+    e_pc = next(e["evidence_id"] for e in bundle.evidence_registry if e["file_path"] == ".pre-commit-config.yaml")
+
+    ai_output = (
+        "# org/safetext-cross — Technical Documentation\n\n"
+        "## Overview\n"
+        f"- SafeText escapes unsafe HTML (`README.md`) [{e_readme}].\n\n"
+        "## Usage Examples```pycon\n"
+        ">>> # Inside fenced block, [E999] stays literal\n"
+        ">>> escape('<a>')\n"
+        "```\n\n"
+        "## Internal Architecture\n"
+        f"- Falls back from `safetext._speedups` (`src/safetext/_speedups.c`) to `safetext._native` (`src/safetext/_native.py`) [{e_fb}, {e_esc}, {e_readme}, E999].\n"
+        f"- Compiled C extension source `src/safetext/_speedups.c` [{e_c}].\n\n"
+        "## Contribution Guide\n"
+        f"- Automated hooks (`.pre-commit-config.yaml`) [{e_pc}] and notes `README.md` [{e_readme}].\n"
+    )
+    mocker.patch("app.ai.fallback_provider.FallbackAIProvider.generate_text", return_value=ai_output)
+
+    resp = await async_client.post(f"/api/v1/repos/{repo_id}/docs/generate")
+    assert resp.status_code == 200
+    data = resp.json()
+    doc = data["documentation"]
+
+    # 1. Heading + code fence repaired, non-truncated, literal `[E999]` preserved inside fence
+    assert data["truncated"] is False
+    assert "## Usage Examples\n\n```pycon\n" in doc
+    assert ">>> # Inside fenced block, [E999] stays literal" in doc
+
+    # 2. Cross-file `native_fallback` pointing to `__init__.py` is preserved, while `escape` / `README.md` / `E999` on that line are rejected
+    arch_line = next(ln for ln in doc.splitlines() if "Falls back from" in ln)
+    assert "`src/safetext/__init__.py` (lines 3-6)" in arch_line
+    assert "lines 8-9" not in arch_line
+    assert "README.md" not in arch_line
+    assert "E999" not in arch_line
+
+    # 3. Adjacent file references merged without duplicate filenames
+    contrib_line = next(ln for ln in doc.splitlines() if "Automated hooks" in ln)
+    assert "(`.pre-commit-config.yaml`) `.pre-commit-config.yaml`" not in contrib_line
+    assert "`README.md` `README.md`" not in contrib_line
+    assert "`.pre-commit-config.yaml` (lines 1-3)" in contrib_line or "`.pre-commit-config.yaml`)" in contrib_line
+
+
+@pytest.mark.asyncio
+async def test_provider_aware_groq_budget_compacts_large_repo_keeps_valid_json_and_preserves_cache_on_error(
+    db_session, async_client, mocker
+):
+    """
+    Verifies provider-aware documentation budgeting:
+    - Large repo prompts stay within conservative Groq 8000-TPM allowance (input + completion + reasoning reserve).
+    - Prioritized JSON blocks remain well-formed and keep full server-side evidence registry intact.
+    - Gemini primary receives the uncompacted full prompt; Groq fallback receives compact prompt.
+    - Failed generation (e.g. 429) or truncated output preserves previously cached valid AI docs.
+    """
+    import json
+    from unittest.mock import AsyncMock
+    from sqlalchemy import select
+    from app.ai.base import AIProviderError
+    from app.ai.fallback_provider import FallbackAIProvider
+    from app.ai.gemini_provider import GeminiProvider
+    from app.ai.groq_provider import GroqProvider
+    from app.analyzers.doc_fact_extractor import DocFactExtractor
+    from app.analyzers.doc_token_budgeter import build_compact_doc_prompt, compute_groq_doc_budget
+    from app.models.repository import Repository
+    from app.services.doc_generator_service import DOC_SYSTEM_PROMPT, DocGeneratorService
+
+    many_methods = "\n".join(
+        f"    def helper_{i}(self, val: int) -> int:\n        '''Method doc {i}.'''\n        return val + {i}\n"
+        for i in range(45)
+    )
+    large_py = (
+        "class BigProcessor:\n"
+        "    '''Processes widgets at scale.'''\n"
+        f"{many_methods}"
+    )
+    large_readme = "# MegaPkg\n\n" + "\n".join(
+        f"Paragraph {i}: MegaPkg handles distributed widget pipelines with deterministic checks."
+        for i in range(80)
+    )
+    file_entries = [
+        ("pyproject.toml", "TOML", '[project]\nname = "megapkg"\nrequires-python = ">=3.11"\ndependencies = ["httpx>=0.27"]\n'),
+        ("README.md", "Markdown", large_readme),
+        ("src/megapkg/__init__.py", "Python", large_py),
+    ] + [
+        (f"src/megapkg/mod_{i}.py", "Python", f"def fn_{i}(x: str) -> str:\n    return x\n")
+        for i in range(20)
+    ]
+
+    repo_id = await _seed_repo_with_files(
+        db_session,
+        owner="org",
+        name="megapkg",
+        primary_language="Python",
+        file_entries=file_entries,
+    )
+
+    loaded_files, rev, inc = await DocGeneratorService(db_session)._load_indexed_files(repo_id)
+    bundle = DocFactExtractor().build_evidence_bundle("org/megapkg", loaded_files, indexed_revision=rev, total_indexed_files=len(loaded_files), incomplete_indexing=inc)
+    # Server-side fact registry preserves full extracted class methods (capped at 30 by extractor) unchanged
+    orig_method_count = len(bundle.facts["public_classes"][0]["methods"])
+    assert orig_method_count == 30
+
+    budget = compute_groq_doc_budget("openai/gpt-oss-120b")
+    assert budget.input_token_budget + budget.effective_completion_tokens <= budget.tpm_limit - budget.safety_margin_tokens
+
+    repo_row = (await db_session.execute(select(Repository).where(Repository.id == repo_id))).scalars().first()
+    compact_prompt, compact_sys, compact_max, tel = build_compact_doc_prompt(repo_row, bundle, budget=budget)
+    assert len(bundle.facts["public_classes"][0]["methods"]) == orig_method_count
+
+    assert tel["estimated_total_request_tokens"] <= budget.tpm_limit - budget.safety_margin_tokens
+    assert tel["estimated_input_tokens"] <= budget.input_token_budget
+    assert compact_max == budget.requested_completion_tokens
+    # Every serialized JSON line in compact prompt must parse cleanly (never truncated mid-JSON)
+    for ln in compact_prompt.splitlines():
+        if ": {" in ln and ln.split(": {", 1)[0].isupper():
+            json.loads("{" + ln.split(": {", 1)[1])
+
+    e_cls = bundle.facts["public_classes"][0]["evidence_id"]
+    e_ep = next(e["evidence_id"] for e in bundle.evidence_registry if e["fact_type"] == "entrypoint")
+
+    valid_ai_doc = (
+        "# org/megapkg — Technical Documentation\n\n"
+        "## Overview\n"
+        f"- Package entrypoint `src/megapkg/__init__.py` [{e_ep}] provides `BigProcessor` [{e_cls}].\n\n"
+        "## Installation & Requirements\n"
+        "Installation commands are not documented.\n"
+        "- Python `>=3.11`.\n\n"
+        "## Public API Reference\n"
+        f"- `BigProcessor` [{e_cls}].\n"
+    )
+
+    # 1. Gemini succeeds -> full prompt & DOC_SYSTEM_PROMPT sent untouched
+    gem = GeminiProvider(api_key="mock_gemini")
+    gq = GroqProvider(api_key="mock_groq")
+    mocker.patch.object(gem, "generate_text", return_value=valid_ai_doc)
+    gq_spy = mocker.patch.object(gq, "generate_text", return_value=valid_ai_doc)
+
+    svc = DocGeneratorService(db_session)
+    svc.ai_provider = FallbackAIProvider(primary=gem, fallback=gq)
+    res_gem = await svc.generate_technical_docs(repo_id)
+    assert res_gem["generation_mode"] == "ai"
+    assert gem.generate_text.call_args.kwargs["system_prompt"] == DOC_SYSTEM_PROMPT
+    assert len(gem.generate_text.call_args.kwargs["prompt"]) > len(compact_prompt)
+    gq_spy.assert_not_called()
+
+    # 2. Gemini fails -> Groq receives compact prompt (not full prompt)
+    mocker.patch.object(gem, "generate_text", side_effect=AIProviderError("Gemini timeout", provider="gemini"))
+    gq.generate_text = AsyncMock(return_value=valid_ai_doc)
+    res_fb = await svc.generate_technical_docs(repo_id)
+    assert res_fb["generation_mode"] == "ai"
+    assert gq.generate_text.call_args.kwargs["prompt"] == compact_prompt
+    assert gq.generate_text.call_args.kwargs["system_prompt"] == compact_sys
+
+    # 3. Groq fails with 429 -> raises error and preserves cached valid AI doc
+    gq.generate_text = AsyncMock(side_effect=AIProviderError("Rate limit", provider="groq", status_code=429, error_code="rate_limit"))
+    with pytest.raises(AIProviderError):
+        await svc.generate_technical_docs(repo_id)
+    cached = await svc.get_cached_docs(repo_id)
+    assert cached["generation_mode"] == "ai"
+    assert "BigProcessor" in cached["documentation"]
+
+    # 4. Groq fails with 413 once -> compacts once to 0.62 scale and succeeds; retries at most once
+    prompts_on_413 = []
+
+    async def fail_first_413(prompt, **kwargs):
+        prompts_on_413.append(prompt)
+        if len(prompts_on_413) == 1:
+            raise AIProviderError("Too large", provider="groq", is_retryable=False, status_code=413, error_code="payload_too_large")
+        return valid_ai_doc
+
+    gq.generate_text = AsyncMock(side_effect=fail_first_413)
+    res_413 = await svc.generate_technical_docs(repo_id)
+    assert res_413["generation_mode"] == "ai"
+    assert len(prompts_on_413) == 2
+    assert len(prompts_on_413[1]) < len(prompts_on_413[0])
+
+    # 5. Truncated Groq response raises 503 and preserves cached valid AI doc
+    gq.generate_text = AsyncMock(return_value="# Incomplete ```python\ncode")
+    with pytest.raises(Exception):
+        await svc.generate_technical_docs(repo_id)
+    cached_after_trunc = await svc.get_cached_docs(repo_id)
+    assert cached_after_trunc["truncated"] is False
+    assert "BigProcessor" in cached_after_trunc["documentation"]
+
+
+@pytest.mark.asyncio
+async def test_citation_variants_internal_label_cleanup_tech_paths_429_and_singleflight(
+    db_session, async_client, mocker
+):
+    """
+    Comprehensive regression coverage for Documentation v5 polish:
+    - TASK 1: `[E1]`, `[E1, E2]`, ``[`E98`]``, ``[`E110`-`E111`]``, `[E1–E4]`, `[E1, E3-E5]`
+      resolve accurately while oversized `[E27-E55]` ranges are safely bounded and never
+      blindly expanded; unknown/backticked IDs cannot survive into final output.
+    - TASK 2: Internal prompt tags (`[TESTING_INSTALL_EXAMPLES]`, `[MANIFESTS_AND_RUNTIME]`,
+      `[EXCERPTS]`, `[Identity]`, `[implicit from repository]`) are stripped without altering
+      real Markdown links, `[tool.pytest]` config headers, or fenced code blocks.
+    - TASK 3: `Node.js`, `Express.js`, `Next.js`, `Vue.js`, `Nuxt.js`, `Deno.js` are NOT flagged
+      as unverified paths, whereas real filenames (`server.js`, `app.js`, `docker-compose.yml`,
+      `../evil.js`, `fake.js`) are validated accurately.
+    - TASK 4: HTTP 429 from AI returns 429 + Retry-After header while preserving cached docs,
+      and concurrent requests for the same repo coalesce single-flight within the worker.
+    """
+    import asyncio
+    import re
+    from app.ai.base import AIProviderError
+    from app.analyzers.doc_grounding_validator import DocGroundingValidator
+
+    evidence_registry = [
+        {"evidence_id": f"E{i}", "fact_type": "function", "file_path": "server.js", "start_line": i, "end_line": i, "symbol_name": f"fn_{i}", "keywords": [f"fn_{i}"]}
+        for i in range(1, 116)
+    ]
+    facts = {
+        "technologies": ["Node.js", "Express", "Next.js", "Docker"],
+        "public_functions": [{"name": f"fn_{i}"} for i in range(1, 116)],
+        "install_commands_documented": False,
+    }
+    valid_paths = {"server.js", "app.js", "docker-compose.yml", "package.json"}
+
+    raw_md = (
+        "# app — Technical Documentation\n\n"
+        "## Overview\n"
+        "Built with Node.js, Express.js, Next.js, Vue.js, Nuxt.js, and Deno.js [Identity].\n"
+        "Runtime uses `server.js` and `docker-compose.yml`, while missing `fake_app.js` and `../evil.js` should be flagged.\n\n"
+        "## Public API Reference\n"
+        "- Single `fn_1`: [\u200bE1] and backticked `fn_98`: [`E98`].\n"
+        "- Backticked pair `fn_110`, `fn_111`: [`E110`‑`E111`].\n"
+        "- En-dash bounded range: [E1–E4].\n"
+        "- Mixed list and range: [E1, E3-E5] [MANIFESTS_AND_RUNTIME] [DEPENDENCY_GROUPS] [EXCERPTS].\n"
+        "- Oversized range should not blindly attach 29 items: [E27-E55] [TESTING_INSTALL_EXAMPLES] [tests count: 6] [implicit from repository].\n"
+        "- Keep [External Guide](https://example.com/docs) and `[project.dependencies]` intact.\n\n"
+        "```python\n"
+        "# Literal placeholders inside fenced block must survive:\n"
+        "tags = ['[`E98`]', '[E27-E55]', '[TESTING_INSTALL_EXAMPLES]']\n"
+        "```\n"
+    )
+
+    res = DocGroundingValidator().validate_and_ground(
+        markdown=raw_md,
+        facts=facts,
+        valid_file_paths=valid_paths,
+        evidence_registry=evidence_registry,
+    )
+    out = res.markdown
+    non_code = re.sub(r"```[\s\S]*?```", "", out)
+
+    # TASK 1 assertions
+    assert "`server.js` (line 1)" in non_code
+    assert "`server.js` (line 98)" in non_code
+    assert "`server.js` (line 110)" in non_code
+    assert "`server.js` (line 111)" in non_code
+    assert "`server.js` (line 3)" in non_code
+    assert "`server.js` (line 4)" in non_code
+    assert "`server.js` (line 5)" in non_code
+    assert "E27" not in non_code and "E55" not in non_code and "E98" not in non_code and "E110" not in non_code
+    # Code fence preserved verbatim
+    assert "tags = ['[`E98`]', '[E27-E55]', '[TESTING_INSTALL_EXAMPLES]']" in out
+
+    # TASK 2 assertions
+    for leaked in ("[Identity]", "[MANIFESTS_AND_RUNTIME]", "[DEPENDENCY_GROUPS]", "[EXCERPTS]", "[TESTING_INSTALL_EXAMPLES]", "[tests count: 6]", "[implicit from repository]", "\u200b"):
+        assert leaked not in non_code
+    assert "[External Guide](https://example.com/docs)" in non_code
+    assert "`[project.dependencies]`" in non_code
+
+    # TASK 3 assertions
+    for fw in ("Node.js", "Express.js", "Next.js", "Vue.js", "Nuxt.js", "Deno.js"):
+        assert fw in non_code
+        assert f"{fw} *(unverified path)*" not in non_code
+    assert "`server.js` *(unverified path)*" not in non_code
+    assert "`docker-compose.yml` *(unverified path)*" not in non_code
+    assert "`fake_app.js` *(unverified path)*" in non_code
+    assert "`../evil.js` *(unverified path)*" in non_code
+
+    # TASK 4: Endpoint HTTP 429 + Retry-After + preserved cache + single-flight concurrent coalescing
+    repo_id = await _seed_repo_with_files(
+        db_session,
+        owner="org",
+        name="nodeapp",
+        primary_language="JavaScript",
+        file_entries=[
+            ("package.json", "JSON", '{"name":"nodeapp","dependencies":{"express":"^4.18.0"}}'),
+            ("server.js", "JavaScript", "const express = require('express');\nfunction start() {}\nmodule.exports = { start };\n"),
+        ],
+    )
+
+    calls = {"n": 0}
+
+    async def slow_ai(*args, **kwargs):
+        calls["n"] += 1
+        await asyncio.sleep(0.08)
+        return (
+            "# org/nodeapp — Technical Documentation\n\n"
+            "## Overview\nUses Express.js (`server.js`).\n\n"
+            "## Architecture\nSingle HTTP entrypoint.\n"
+        )
+
+    mocker.patch("app.ai.fallback_provider.FallbackAIProvider.generate_text", side_effect=slow_ai)
+    r1, r2 = await asyncio.gather(
+        async_client.post(f"/api/v1/repos/{repo_id}/docs/generate"),
+        async_client.post(f"/api/v1/repos/{repo_id}/docs/generate"),
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert calls["n"] == 1  # Coalesced within same worker
+
+    # Now simulate rolling 429 -> must return 429 + Retry-After AND preserve cached AI doc
+    mocker.patch(
+        "app.ai.fallback_provider.FallbackAIProvider.generate_text",
+        side_effect=AIProviderError("Rate limit", provider="fallback", status_code=429, error_code="rate_limit", retry_after=11.2),
+    )
+    r429 = await async_client.post(f"/api/v1/repos/{repo_id}/docs/generate")
+    assert r429.status_code == 429
+    assert r429.headers.get("retry-after") == "12"
+    assert "rate limit" in r429.json()["detail"].lower()
+
+    cached_get = await async_client.get(f"/api/v1/repos/{repo_id}/docs")
+    assert cached_get.status_code == 200
+    assert cached_get.json()["generation_mode"] == "ai"
+    assert "Express.js" in cached_get.json()["documentation"]
+

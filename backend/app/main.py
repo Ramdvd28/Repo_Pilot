@@ -80,6 +80,24 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(AIProviderError)
 async def ai_provider_exception_handler(request: Request, exc: AIProviderError):
+    if getattr(exc, "error_code", None) == "rate_limit" or getattr(exc, "status_code", None) == 429:
+        headers = {}
+        retry_after = getattr(exc, "retry_after", None)
+        wait_hint = " Please wait a few seconds and retry."
+        if isinstance(retry_after, (int, float)) and retry_after > 0:
+            ceil_sec = max(1, min(int(retry_after + 0.999), 120))
+            headers["Retry-After"] = str(ceil_sec)
+            wait_hint = f" Please wait ~{ceil_sec}s and retry."
+        return JSONResponse(
+            status_code=429,
+            headers=headers,
+            content={
+                "detail": (
+                    "AI provider rate limit temporarily reached; any existing documentation has been preserved."
+                    + wait_hint
+                )
+            },
+        )
     return JSONResponse(
         status_code=503,
         content={"detail": "AI service is temporarily unavailable. Please try again in a moment."}

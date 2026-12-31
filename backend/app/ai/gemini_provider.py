@@ -137,7 +137,7 @@ class GeminiProvider(AIProvider):
                     if candidates:
                         raw_reason = getattr(candidates[0], "finish_reason", None)
                         self.last_finish_reason = str(raw_reason) if raw_reason is not None else None
-                    if response and getattr(response, "text", None):
+                    if response and isinstance(getattr(response, "text", None), str) and response.text.strip():
                         return response.text
                     raise AIProviderError("Gemini returned an empty or blocked response", provider="gemini")
                 except asyncio.TimeoutError as e:
@@ -177,7 +177,7 @@ class GeminiProvider(AIProvider):
                         timeout=settings.AI_TIMEOUT_SECONDS
                     )
 
-                if response and hasattr(response, "text") and response.text:
+                if response and isinstance(getattr(response, "text", None), str) and response.text.strip():
                     return response.text
 
                 raise AIProviderError("Gemini returned an empty or blocked response", provider="gemini")

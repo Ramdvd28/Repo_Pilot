@@ -162,6 +162,14 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     AI_TIMEOUT_SECONDS: float = 30.0
 
+    # Provider-Aware Documentation Token Budgets
+    GEMINI_DOC_INPUT_TOKEN_BUDGET: int = 28000
+    GEMINI_DOC_MAX_OUTPUT_TOKENS: int = 4096
+    GROQ_TPM_LIMIT: int = 8000
+    GROQ_DOC_SAFETY_MARGIN_TOKENS: int = 800
+    GROQ_DOC_COMPLETION_TOKENS: int = 2048
+    GROQ_REASONING_RESERVE_TOKENS: int = 512
+
     # Embeddings & Semantic RAG Configuration
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-2"
     EMBEDDING_MODEL: str = "gemini-embedding-2"

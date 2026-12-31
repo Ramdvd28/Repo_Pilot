@@ -12,7 +12,7 @@ import { vscDarkPlus } from "react-syntax-highlighter/dist/cjs/styles/prism";
 import { MermaidDiagram } from "./MermaidDiagram";
 import type { ChunkSource } from "../types/repo";
 import { linkifyInlineCitations } from "../lib/citations";
-import { slugifyHeading } from "../lib/docs";
+import { slugifyHeading, stripDocInternalArtifactsOutsideFences } from "../lib/docs";
 
 const SAFE_EXTERNAL_LINK_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
@@ -109,6 +109,8 @@ interface MarkdownRendererProps {
   repoId?: string;
   /** Optional RAG sources used to validate inline file citations */
   sources?: ChunkSource[];
+  /** Strip residual internal documentation placeholders / prompt labels outside fenced code blocks */
+  stripInternalArtifacts?: boolean;
 }
 
 /* ---------- custom components for react-markdown ---------- */
@@ -361,11 +363,17 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   compact = false,
   repoId,
   sources,
+  stripInternalArtifacts = false,
 }: MarkdownRendererProps) {
-  const processedContent = React.useMemo(
-    () => linkifyInlineCitations(content, repoId, sources),
-    [content, repoId, sources]
-  );
+  const processedContent = React.useMemo(() => {
+    const shouldStrip =
+      stripInternalArtifacts ||
+      Boolean(sources?.some((s) => Boolean(s.fact_type || s.evidence_id)));
+    const cleaned = shouldStrip
+      ? stripDocInternalArtifactsOutsideFences(content)
+      : content;
+    return linkifyInlineCitations(cleaned, repoId, sources);
+  }, [content, repoId, sources, stripInternalArtifacts]);
   const components = buildComponents(compact);
 
   return (

@@ -237,4 +237,72 @@ describe("RAG source matching and inline markdown linkification", () => {
       )
     );
   });
+
+  it("omits arbitrary line ranges for bare doc filenames while keeping explicit ranges and AI chat chunks", () => {
+    const docSources = [
+      {
+        evidence_id: "E19",
+        fact_type: "runtime_requirement",
+        file_path: "pyproject.toml",
+        start_line: 19,
+        end_line: 19,
+        symbol_name: "requires-python",
+      },
+      {
+        evidence_id: "E23",
+        fact_type: "manifest_config",
+        file_path: "pyproject.toml",
+        start_line: 66,
+        end_line: 74,
+        symbol_name: "[tool.pytest.ini_options]",
+      },
+    ];
+
+    const input =
+      "Configured in `pyproject.toml` targeting tests `pyproject.toml` (lines 66-74).";
+    const output = linkifyInlineCitations(input, "repo-doc", docSources);
+
+    // Bare `pyproject.toml` links cleanly without ?start=19&end=19
+    assert.ok(
+      output.includes("[`pyproject.toml`](/repo/repo-doc/files?path=pyproject.toml)")
+    );
+    assert.ok(!output.includes("start=19"));
+    // Explicit citation retains exact verified line range
+    assert.ok(
+      output.includes(
+        "[`pyproject.toml` (lines 66-74)](/repo/repo-doc/files?path=pyproject.toml&start=66&end=74)"
+      )
+    );
+
+    // Adjacent duplicate `(`.pre-commit-config.yaml`) `.pre-commit-config.yaml` (lines 1-18)` collapses cleanly
+    const dupInput =
+      "Hooks (`.pre-commit-config.yaml`) `.pre-commit-config.yaml` (lines 1-18) and *(Source: `README.md` `README.md` (lines 14-33))*.";
+    const dupSources = [
+      {
+        evidence_id: "E8",
+        fact_type: "manifest_config",
+        file_path: ".pre-commit-config.yaml",
+        start_line: 1,
+        end_line: 18,
+      },
+      {
+        evidence_id: "E4",
+        fact_type: "doc_section",
+        file_path: "README.md",
+        start_line: 14,
+        end_line: 33,
+      },
+    ];
+    const dupOut = linkifyInlineCitations(dupInput, "repo-doc", dupSources);
+    assert.equal(
+      (dupOut.match(/\.pre-commit-config\.yaml/g) || []).length,
+      2 // label + URL param once
+    );
+    assert.equal(
+      (dupOut.match(/README\.md/g) || []).length,
+      2 // label + URL param once
+    );
+    assert.ok(dupOut.includes("&start=1&end=18)"));
+    assert.ok(dupOut.includes("&start=14&end=33)"));
+  });
 });

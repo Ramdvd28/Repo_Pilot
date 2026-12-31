@@ -94,7 +94,7 @@ SECRET_VALUE_RE = re.compile(
 
 def is_sensitive_or_excluded_path(raw_path: str) -> bool:
     """Returns True for secrets, keys, env files, lockfiles, and noisy generated artifacts."""
-    norm = (raw_path or "").replace("\\", "/").strip().lstrip("./")
+    norm = re.sub(r"^(?:\./|/+)+", "", (raw_path or "").replace("\\", "/").strip())
     if not norm:
         return True
 
@@ -139,29 +139,40 @@ def _md5_hex(text: str) -> str:
     return hashlib.md5((text or "").encode("utf-8", errors="ignore")).hexdigest()
 
 
-def _find_text_line_span(content: str, pattern: str, max_span: int = 25) -> Optional[Tuple[int, int]]:
-    """Finds the 1-indexed line span of a regex/section pattern in a manifest or doc file."""
+def _find_text_line_span(content: str, pattern: str, max_span: int = 40) -> Optional[Tuple[int, int]]:
+    """Finds the 1-indexed line span of a manifest section or multi-line declaration."""
     if not content:
         return None
-    lines = content.splitlines()
+    lines = content.replace("\r\n", "\n").splitlines()
     rx = re.compile(pattern)
     for idx, line in enumerate(lines, start=1):
         if rx.search(line):
             end = idx
-            # Extend across TOML table or indented block cleanly
-            if line.strip().startswith("["):
+            stripped = line.strip()
+            # Multi-line TOML/JSON array or inline table/object: dev = [ ... ], "dependencies": { ... }
+            open_depth = (
+                line.count("[") - line.count("]")
+                + line.count("{") - line.count("}")
+            )
+            if not stripped.startswith("[") and open_depth > 0:
+                depth = open_depth
+                for j in range(idx + 1, min(len(lines), idx + max_span) + 1):
+                    nxt_raw = lines[j - 1]
+                    depth += (
+                        nxt_raw.count("[") - nxt_raw.count("]")
+                        + nxt_raw.count("{") - nxt_raw.count("}")
+                    )
+                    end = j
+                    if depth <= 0:
+                        break
+            # Entire TOML table section header: [dependency-groups], [build-system], etc.
+            elif stripped.startswith("["):
                 for j in range(idx + 1, min(len(lines), idx + max_span) + 1):
                     nxt = lines[j - 1].strip()
                     if nxt.startswith("[") and not nxt.startswith("[["):
                         break
-                    if nxt:
+                    if nxt and not nxt.startswith("#"):
                         end = j
-            elif '"' in line and ("{" in line or "[" in line):
-                for j in range(idx + 1, min(len(lines), idx + max_span) + 1):
-                    nxt = lines[j - 1].strip()
-                    end = j
-                    if nxt in {"}", "},", "]", "],"}:
-                        break
             return idx, end
     return None
 
@@ -577,15 +588,20 @@ class DocFactExtractor:
                                 elif isinstance(item, dict) and "include-group" in item:
                                     parsed_items.append(f"[include-group: {item['include-group']}]")
                             dependency_groups[str(grp)] = parsed_items
-                            gspan = _find_text_line_span(content, rf"^\s*{re.escape(str(grp))}\s*=\s*\[", max_span=12)
+                            gspan = _find_text_line_span(content, rf"^\s*{re.escape(str(grp))}\s*=\s*\[", max_span=25)
                             if gspan:
+                                pkg_tokens = [
+                                    re.split(r"[;\s\[<>=!~]+", p)[0].strip().lower()
+                                    for p in parsed_items
+                                    if p and not p.startswith("[")
+                                ]
                                 manifest_spans.append({
                                     "file_path": fp,
                                     "start_line": gspan[0],
                                     "end_line": gspan[1],
                                     "symbol_name": f"[dependency-groups].{grp}",
                                     "fact_type": "dependency_group",
-                                    "keywords": ["dependency-groups", str(grp).lower(), *(p.split(";")[0].strip().lower() for p in parsed_items[:6])],
+                                    "keywords": ["dependency-groups", str(grp).lower(), *pkg_tokens[:10]],
                                     "snippet": f"{grp} = {parsed_items}",
                                 })
                     span = _find_text_line_span(content, r"^\s*\[dependency-groups\]", max_span=40)
@@ -1548,6 +1564,7 @@ class DocFactExtractor:
             snippet: str,
             fact_type: str = "code_span",
             keywords: Optional[List[str]] = None,
+            related_paths: Optional[List[str]] = None,
         ) -> Optional[str]:
             s_i = max(1, int(s_line or 1))
             e_i = max(s_i, int(e_line or s_i))
@@ -1563,6 +1580,15 @@ class DocFactExtractor:
             raw_key = f"{fp}|{s_i}|{e_i}|{fact_type}|{sym_clean or ''}"
             ev_key = hashlib.sha256(raw_key.encode("utf-8", errors="ignore")).hexdigest()[:12]
 
+            clean_related: List[str] = []
+            seen_rel: Set[str] = set()
+            norm_self = re.sub(r"^(?:\./|/+)+", "", fp.replace("\\", "/").strip())
+            for rp in related_paths or []:
+                norm_rp = re.sub(r"^(?:\./|/+)+", "", str(rp or "").replace("\\", "/").strip())
+                if norm_rp and norm_rp != norm_self and norm_rp in lang_by_path and norm_rp not in seen_rel:
+                    seen_rel.add(norm_rp)
+                    clean_related.append(norm_rp)
+
             kw_set: List[str] = []
             seen_kw: Set[str] = set()
             base_tokens = [fp.lower(), posixpath.basename(fp).lower()]
@@ -1574,7 +1600,7 @@ class DocFactExtractor:
                     seen_kw.add(clean_tok)
                     kw_set.append(clean_tok)
 
-            evidence_registry.append({
+            ev_entry: Dict[str, Any] = {
                 "evidence_id": ev_id,
                 "evidence_key": ev_key,
                 "fact_type": fact_type,
@@ -1586,10 +1612,29 @@ class DocFactExtractor:
                 "claim_summary": f"{fact_type}: {sym_clean or posixpath.basename(fp)} ({fp} lines {s_i}-{e_i})",
                 "keywords": kw_set,
                 "snippet": (snippet or "")[:250].strip(),
-            })
+            }
+            if clean_related:
+                ev_entry["related_paths"] = clean_related
+
+            evidence_registry.append(ev_entry)
             return ev_id
 
-        # 1. Prioritize exact verified manifest, doc, route, DB, class/method, function, extension spans
+            # 1. Prioritize exact verified entrypoint, manifest, doc, route, DB, functions, classes, extension spans
+        raw_ep = (facts.get("entrypoint") or "").strip()
+        ep_path = raw_ep[: -len(" (package)")].strip() if raw_ep.endswith(" (package)") else raw_ep
+        if ep_path and ep_path in lang_by_path:
+            ep_file = next((item for item in files if item["file_path"] == ep_path), None)
+            ep_total = (ep_file or {}).get("total_lines") or 1
+            _register_evidence(
+                ep_path,
+                1,
+                ep_total,
+                "entrypoint",
+                f"Package/application entrypoint `{ep_path}`",
+                fact_type="entrypoint",
+                keywords=["entrypoint", "package", ep_path.lower()],
+            )
+
         for mspan in facts.get("manifest_spans", []):
             ev_id = _register_evidence(
                 mspan["file_path"],
@@ -1631,32 +1676,6 @@ class DocFactExtractor:
                 if ev_id:
                     model["evidence_id"] = ev_id
 
-        for cls in facts.get("public_classes", []):
-            if cls.get("file_path"):
-                ev_id = _register_evidence(
-                    cls["file_path"],
-                    cls.get("start_line") or 1,
-                    cls.get("end_line") or 1,
-                    cls.get("name"),
-                    cls.get("docstring") or f"class {cls.get('name')}",
-                    fact_type="class",
-                    keywords=[cls["name"].lower(), "class"],
-                )
-                if ev_id:
-                    cls["evidence_id"] = ev_id
-                for m in cls.get("methods", []):
-                    m_id = _register_evidence(
-                        m["file_path"],
-                        m.get("start_line") or 1,
-                        m.get("end_line") or 1,
-                        f"{cls['name']}.{m['name']}",
-                        m.get("signature") or "",
-                        fact_type="method",
-                        keywords=[cls["name"].lower(), m["name"].lower(), f"{cls['name']}.{m['name']}".lower(), "method"],
-                    )
-                    if m_id:
-                        m["evidence_id"] = m_id
-
         for fn in facts.get("public_functions", []):
             if fn.get("file_path"):
                 ev_id = _register_evidence(
@@ -1685,9 +1704,40 @@ class DocFactExtractor:
                 if ev_id:
                     exp["evidence_id"] = ev_id
 
+        for cls in facts.get("public_classes", []):
+            if cls.get("file_path"):
+                ev_id = _register_evidence(
+                    cls["file_path"],
+                    cls.get("start_line") or 1,
+                    cls.get("end_line") or 1,
+                    cls.get("name"),
+                    cls.get("docstring") or f"class {cls.get('name')}",
+                    fact_type="class",
+                    keywords=[cls["name"].lower(), "class"],
+                )
+                if ev_id:
+                    cls["evidence_id"] = ev_id
+                for m in cls.get("methods", []):
+                    m_id = _register_evidence(
+                        m["file_path"],
+                        m.get("start_line") or 1,
+                        m.get("end_line") or 1,
+                        f"{cls['name']}.{m['name']}",
+                        m.get("signature") or "",
+                        fact_type="method",
+                        keywords=[cls["name"].lower(), m["name"].lower(), f"{cls['name']}.{m['name']}".lower(), "method"],
+                    )
+                    if m_id:
+                        m["evidence_id"] = m_id
+
         for ext in facts.get("c_extensions", []):
             fp_ext = ext.get("defined_in") or ext.get("file_path")
             if fp_ext:
+                ext_rel_paths = [
+                    re.sub(r"^(?:\./|/+)+", "", str(p).replace("\\", "/").strip())
+                    for p in ((ext.get("sources") or []) + ([ext.get("file_path")] if ext.get("file_path") else []))
+                    if p
+                ]
                 ev_id = _register_evidence(
                     fp_ext,
                     ext.get("start_line") or 1,
@@ -1696,11 +1746,32 @@ class DocFactExtractor:
                     ", ".join(ext.get("macros") or ext.get("sources") or []),
                     fact_type="c_extension",
                     keywords=["c_extension", "_speedups", *(m.lower() for m in (ext.get("macros") or [])[:6]), *(fn.lower() for fn in (ext.get("functions") or [])[:6])],
+                    related_paths=ext_rel_paths,
                 )
                 if ev_id:
                     ext["evidence_id"] = ev_id
 
         for fb in facts.get("native_fallbacks", []):
+            fb_dir = posixpath.dirname(fb["file_path"])
+            import_items = [str(x) for x in ((fb.get("primary_import") or []) + (fb.get("fallback_import") or []))]
+            mod_stems: List[str] = []
+            fb_rel_paths: List[str] = []
+            for imp in import_items:
+                clean_imp = imp.strip()
+                parts = [p for p in clean_imp.lstrip(".").split(".") if p]
+                if not parts:
+                    continue
+                mod_stems.extend(p.lower() for p in parts[:2])
+                candidate_prefixes = []
+                if fb_dir:
+                    candidate_prefixes.append(f"{fb_dir}/{parts[0]}")
+                candidate_prefixes.append("/".join(parts[:2]))
+                candidate_prefixes.append(parts[0])
+                for cand in candidate_prefixes:
+                    for repo_fp in lang_by_path:
+                        stem = repo_fp.rsplit(".", 1)[0]
+                        if repo_fp == cand or stem == cand or stem.endswith(f"/{parts[0]}"):
+                            fb_rel_paths.append(repo_fp)
             ev_id = _register_evidence(
                 fb["file_path"],
                 fb.get("start_line") or 1,
@@ -1708,7 +1779,8 @@ class DocFactExtractor:
                 "native_fallback",
                 f"{fb.get('primary_import')} -> {fb.get('fallback_import')}",
                 fact_type="native_fallback",
-                keywords=["fallback", "importerror", "_speedups", "_native"],
+                keywords=["native_fallback", "fallback", "importerror", *mod_stems],
+                related_paths=fb_rel_paths,
             )
             if ev_id:
                 fb["evidence_id"] = ev_id

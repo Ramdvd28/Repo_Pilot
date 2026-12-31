@@ -154,9 +154,34 @@ export function findMatchingSource(
       (src) => src.start_line <= reqEnd && src.end_line >= requestedStart
     );
     if (overlapping) return overlapping;
+  } else {
+    const genericFileSource = matching.find(
+      (src) => src.fact_type === "entrypoint" || src.fact_type === "file_summary"
+    );
+    if (genericFileSource) return genericFileSource;
   }
 
   return matching[0];
+}
+
+export function collapseDuplicateAdjacentCitations(segment: string): string {
+  // 1. `(`file.ext`) `file.ext` (lines 1-18)` -> `(`file.ext` (lines 1-18))`
+  let updated = segment.replace(
+    /\(\s*(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\1\s*\)\s+(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\3(\s*(?:\(\s*(?:lines?\b\s*|L\s*)\d+[^)\n]*\)|(?:,\s*|\s+)(?:lines?\b\s*|L\s*)\d+(?:\s*(?:[-–—]|\bto)\s*L?\d+)?|(?::L?|#L)\d+(?:\s*(?:[-–—]|\bto)\s*L?\d+)?))/gi,
+    (full, q1, p1: string, q2, p2: string, lineSuffix: string) => {
+      if (normalizeRepoPath(p1) !== normalizeRepoPath(p2)) return full;
+      return `(${q2}${p2}${q2}${lineSuffix})`;
+    }
+  );
+  // 2. `` `file.ext` `file.ext` (lines 14-33) `` -> `` `file.ext` (lines 14-33) ``
+  updated = updated.replace(
+    /(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\1\s+(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\3(\s*(?:\(\s*(?:lines?\b\s*|L\s*)\d+[^)\n]*\)|(?:,\s*|\s+)(?:lines?\b\s*|L\s*)\d+(?:\s*(?:[-–—]|\bto)\s*L?\d+)?|(?::L?|#L)\d+(?:\s*(?:[-–—]|\bto)\s*L?\d+)?))/gi,
+    (full, _q1, p1: string, q2, p2: string, lineSuffix: string) => {
+      if (normalizeRepoPath(p1) !== normalizeRepoPath(p2)) return full;
+      return `${q2}${p2}${q2}${lineSuffix}`;
+    }
+  );
+  return updated;
 }
 
 function linkifyPlainSegment(
@@ -164,7 +189,8 @@ function linkifyPlainSegment(
   repoId: string,
   sources: ChunkSource[]
 ): string {
-  return segment.replace(
+  const deduped = collapseDuplicateAdjacentCitations(segment);
+  return deduped.replace(
     CITATION_CANDIDATE_RE,
     (
       fullMatch,
@@ -192,12 +218,17 @@ function linkifyPlainSegment(
         return fullMatch;
       }
 
-      const resolvedRange = parseLineRange(
-        parsedRange?.startLine,
-        parsedRange?.endLine,
-        matchedSource.start_line,
-        matchedSource.end_line
-      );
+      const omitRangeForBareDoc =
+        !parsedRange && Boolean(matchedSource.fact_type);
+
+      const resolvedRange = omitRangeForBareDoc
+        ? null
+        : parseLineRange(
+            parsedRange?.startLine,
+            parsedRange?.endLine,
+            matchedSource.start_line,
+            matchedSource.end_line
+          );
 
       const url = buildFileCitationUrl(
         repoId,

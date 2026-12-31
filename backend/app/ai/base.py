@@ -5,13 +5,24 @@ from typing import List, Dict, Any, Optional
 class AIProviderError(Exception):
     """
     Exception raised when an AI provider fails due to rate limits, quota exhaustion,
-    timeouts, or service errors.
+    payload size limits, timeouts, or service errors.
     """
-    def __init__(self, message: str, provider: Optional[str] = None, is_retryable: bool = True):
+    def __init__(
+        self,
+        message: str,
+        provider: Optional[str] = None,
+        is_retryable: bool = True,
+        status_code: Optional[int] = None,
+        error_code: Optional[str] = None,
+        retry_after: Optional[float] = None,
+    ):
         super().__init__(message)
         self.message = message
         self.provider = provider
         self.is_retryable = is_retryable
+        self.status_code = status_code
+        self.error_code = error_code
+        self.retry_after = retry_after
 
 
 class AIProvider(ABC):

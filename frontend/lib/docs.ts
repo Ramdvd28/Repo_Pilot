@@ -1,6 +1,7 @@
 import type { ChunkSource, DocSection } from "../types/repo";
 import {
   buildFileCitationUrl,
+  collapseDuplicateAdjacentCitations,
   findMatchingSource,
   isSafeRepoFilePath,
   normalizeRepoPath,
@@ -90,20 +91,25 @@ export function buildValidatedDocSources(
   const result: ValidatedDocSource[] = [];
 
   for (const src of sources) {
+    const isGenericFile =
+      src.fact_type === "entrypoint" || src.fact_type === "file_summary";
     const url = buildFileCitationUrl(
       repoId,
       src.file_path,
-      src.start_line,
-      src.end_line
+      isGenericFile ? undefined : src.start_line,
+      isGenericFile ? undefined : src.end_line
     );
     if (!url) continue;
 
-    const dedupeKey = `${src.file_path}:${src.start_line}-${src.end_line}`;
+    const dedupeKey = isGenericFile
+      ? `${src.file_path}:generic`
+      : `${src.file_path}:${src.start_line}-${src.end_line}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const lineLabel =
-      src.start_line && src.end_line && src.end_line > src.start_line
+    const lineLabel = isGenericFile
+      ? ""
+      : src.start_line && src.end_line && src.end_line > src.start_line
         ? `lines ${src.start_line}–${src.end_line}`
         : src.start_line
           ? `line ${src.start_line}`
@@ -134,6 +140,50 @@ const PROTECTED_EXTERNAL_LINK_RE =
   /(!?\[[^\]\n]*\]\([^)\n]+\)|https?:\/\/[^\s)>\]]+)/gi;
 const EXPORT_CITATION_RE =
   /(`?)([A-Za-z0-9_.\-/]+?\.[A-Za-z0-9_]+)\1(?:\s*\(\s*(?:lines?\b\s*|L\s*)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?\s*\)|(?:\s*,\s*|\s+)(?:lines?\b\s*|L\s*)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?|(?::L?|#L)(\d+)(?:\s*(?:[-–—]|\bto)\s*L?(\d+))?)?/gi;
+const EXPORT_EVIDENCE_UNIT =
+  "`?E\\d+`?(?:\\s*[-\\u2010-\\u2015\\u2212]\\s*`?E\\d+`?)?";
+const EXPORT_EVIDENCE_LIST = `${EXPORT_EVIDENCE_UNIT}(?:\\s*[,;]\\s*${EXPORT_EVIDENCE_UNIT})*`;
+const EXPORT_UNRESOLVED_PLACEHOLDER_RE = new RegExp(
+  "`?(?:(\\(\\s*)\\[\\s*" +
+    EXPORT_EVIDENCE_LIST +
+    "\\s*\\](\\s*\\))|\\[\\s*" +
+    EXPORT_EVIDENCE_LIST +
+    "\\s*\\]|\\(\\s*" +
+    EXPORT_EVIDENCE_LIST +
+    "\\s*\\))`?",
+  "g"
+);
+const EXPORT_ADJACENT_EVIDENCE_RANGE_RE =
+  /`?\[\s*`?E\d+`?\s*\]`?\s*[-\u2010-\u2015\u2212]\s*`?\[\s*`?E\d+`?\s*\]`?/g;
+const EXPORT_INTERNAL_LABEL_RE =
+  /\[\s*(?:TESTING_INSTALL_EXAMPLES|MANIFESTS_AND_RUNTIME|ARCHITECTURE_AND_DEPENDENCIES|ROUTES_AND_MODELS|PUBLIC_API|IDENTITY|EXCERPTS|EVIDENCE_REGISTRY|EVIDENCE\s+LIST|DEPENDENCY_GROUPS|TESTS?\s+COUNT\s*:\s*\d+|VERIFIED(?:\s+DETERMINISTIC)?\s+FACTS|implicit(?:\s+from\s+[^\]\n]+)?|architecture\s+component(?:\s+evidence)?|architecture\s+evidence|README\s+contribution\s+section)\s*\](?!\()/gi;
+const INVISIBLE_FORMAT_CHARS_RE = /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g;
+
+export function stripDocInternalArtifactsOutsideFences(markdown: string): string {
+  if (!markdown) return markdown || "";
+  return markdown
+    .split(FENCED_CODE_BLOCK_RE)
+    .map((block, idx) => {
+      if (idx % 2 === 1) return block;
+      const parts = block.split(PROTECTED_EXTERNAL_LINK_RE);
+      return parts
+        .map((part, pIdx) => {
+          if (pIdx % 2 === 1) return part;
+          return part
+            .replace(INVISIBLE_FORMAT_CHARS_RE, "")
+            .replace(EXPORT_ADJACENT_EVIDENCE_RANGE_RE, "")
+            .replace(EXPORT_UNRESOLVED_PLACEHOLDER_RE, "")
+            .replace(EXPORT_INTERNAL_LABEL_RE, "")
+            .replace(/\(\s*[,;]*\s*\)/g, "")
+            .replace(/\(\s*[,;]+\s*/g, "(")
+            .replace(/\s*[,;]+\s*\)/g, ")")
+            .replace(/[ \t]{2,}/g, " ")
+            .replace(/[ \t]+([.,;:])/g, "$1");
+        })
+        .join("");
+    })
+    .join("");
+}
 
 export function isValidGitCommitSha(sha?: string | null): boolean {
   if (!sha) return false;
@@ -215,7 +265,8 @@ function convertSegmentToGitHubLinks(
   updated = parts
     .map((part, idx) => {
       if (idx % 2 === 1) return part;
-      return part.replace(
+      const deduped = collapseDuplicateAdjacentCitations(part);
+      return deduped.replace(
         EXPORT_CITATION_RE,
         (
           fullMatch,
@@ -240,12 +291,17 @@ function convertSegmentToGitHubLinks(
           );
           if (!matchedSource) return fullMatch;
 
-          const resolvedRange = parseLineRange(
-            parsedRange?.startLine,
-            parsedRange?.endLine,
-            matchedSource.start_line,
-            matchedSource.end_line
-          );
+          const omitRangeForBareDoc =
+            !parsedRange && Boolean(matchedSource.fact_type);
+
+          const resolvedRange = omitRangeForBareDoc
+            ? null
+            : parseLineRange(
+                parsedRange?.startLine,
+                parsedRange?.endLine,
+                matchedSource.start_line,
+                matchedSource.end_line
+              );
           const ghUrl = buildGitHubBlobUrl({
             owner,
             name,
@@ -276,6 +332,8 @@ export function prepareReadmeExportContent(
   const normalized = (markdown || "").replace(/\r\n/g, "\n").trim();
   if (!normalized) return "";
 
+  const sanitizedBase = stripDocInternalArtifactsOutsideFences(normalized);
+
   const owner = options?.owner;
   const name = options?.name;
   const ref = isValidGitCommitSha(options?.commitSha)
@@ -284,10 +342,10 @@ export function prepareReadmeExportContent(
   const sources = options?.sources || [];
 
   if (!owner || !name || !ref || sources.length === 0) {
-    return `${normalized}\n`;
+    return `${sanitizedBase}\n`;
   }
 
-  const converted = normalized
+  const converted = sanitizedBase
     .split(FENCED_CODE_BLOCK_RE)
     .map((block, idx) =>
       idx % 2 === 1

@@ -101,6 +101,7 @@ export default function TechnicalDocsPage() {
   }, [generating]);
 
   const handleGenerateDocs = async () => {
+    if (generating) return;
     setGenerating(true);
     setGenError(null);
     try {
@@ -453,6 +454,7 @@ export default function TechnicalDocsPage() {
               content={docs?.documentation || ""}
               repoId={repoId}
               sources={docs?.sources || []}
+              stripInternalArtifacts
             />
           </div>
         </div>
